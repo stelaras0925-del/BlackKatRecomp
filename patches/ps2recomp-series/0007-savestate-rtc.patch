@@ -142,10 +142,10 @@ index ad58fb4e436d8a411053512855a6276382e8f6a2..b8e09019c503e984454c82891b50161f
  }
 diff --git a/ps2xRuntime/include/runtime/ps2_savestate.h b/ps2xRuntime/include/runtime/ps2_savestate.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..9a10c04b357f85785605f9f7eeeb71219089b7e8
+index 0000000000000000000000000000000000000000..c753a5cc18afc32345e83bb301c5d300e89dd8eb
 --- /dev/null
 +++ b/ps2xRuntime/include/runtime/ps2_savestate.h
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,74 @@
 +#pragma once
 +
 +#include <cstddef>
@@ -170,7 +170,8 @@ index 0000000000000000000000000000000000000000..9a10c04b357f85785605f9f7eeeb7121
 +//       process, else LOAD, else the newest valid .bkss in the save location).
 +//       Queued until the first host present / vsync safe point; not dropped.
 +//   PS2X_SAVESTATE_PATH=<file or dir>  default $XDG_DATA_HOME/blackkat/savestates
-+//       (or $HOME/.local/share/blackkat/savestates, else /tmp/bk/cgr6)
++//       (or $HOME/.local/share/blackkat/savestates, else /tmp/bk/cgr6;
++//       macOS: $HOME/Library/Application Support/blackkat/savestates)
 +//       as dump_<tick>.bkss. Never written under a memory-card path
 +//       (mc0 / BASLUS-20365).
 +//
@@ -264,10 +265,10 @@ index 56a978eae4fb3141800583e6c734598b06fd5a38..bdd6076772f222c869671f8cd463ce47
  
 diff --git a/ps2xRuntime/src/lib/ps2_savestate.cpp b/ps2xRuntime/src/lib/ps2_savestate.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..8d7b16e94815a2513135ed9ce340a3727165c96a
+index 0000000000000000000000000000000000000000..499b1b969d8937b27d8f04a48cb3c9dee94ab1f6
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/ps2_savestate.cpp
-@@ -0,0 +1,1240 @@
+@@ -0,0 +1,1248 @@
 +#include "runtime/ps2_savestate.h"
 +
 +#include "ps2_runtime.h"
@@ -438,7 +439,11 @@ index 0000000000000000000000000000000000000000..8d7b16e94815a2513135ed9ce340a372
 +            if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg && xdg[0])
 +                return std::string(xdg) + "/blackkat/savestates";
 +            if (const char *home = std::getenv("HOME"); home && home[0])
++#if defined(__APPLE__)
++                return std::string(home) + "/Library/Application Support/blackkat/savestates";
++#else
 +                return std::string(home) + "/.local/share/blackkat/savestates";
++#endif
 +            return "/tmp/bk/cgr6";
 +        }
 +
@@ -583,7 +588,11 @@ index 0000000000000000000000000000000000000000..8d7b16e94815a2513135ed9ce340a372
 +                    continue;
 +                if (!validBkss(cand))
 +                    continue;
++#if defined(__APPLE__)
++                const timespec ts = cs.st_mtimespec; // Darwin's name for st_mtim
++#else
 +                const timespec ts = cs.st_mtim;
++#endif
 +                const bool newer = best.empty() ||
 +                                   ts.tv_sec > bestTs.tv_sec ||
 +                                   (ts.tv_sec == bestTs.tv_sec && ts.tv_nsec > bestTs.tv_nsec) ||

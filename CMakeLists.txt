@@ -13,6 +13,13 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# The macOS port targets Apple Silicon only (see docs/macos.md). Intel Macs are not supported.
+if(APPLE AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+    message(FATAL_ERROR
+        "BlackKatRecomp on macOS supports Apple Silicon (arm64) only; this configure targets "
+        "'${CMAKE_SYSTEM_PROCESSOR}'. Use the macos-release preset on an Apple Silicon Mac.")
+endif()
+
 # ps2xRuntime includes <smmintrin.h> directly. Upstream CI passes the same flag.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
     add_compile_options(-msse4.1)
@@ -171,20 +178,50 @@ else()
     if(NOT TARGET rlImGui)
         message(FATAL_ERROR "rlImGui target missing (needed by the blackkat launcher)")
     endif()
-    add_library(blackkat_launcher STATIC src/launcher.cpp)
+    # The in-game debug menu (src/debug_menu.cpp, F1) uses the same UI libraries and lives here too.
+    add_library(blackkat_launcher STATIC src/launcher.cpp src/debug_menu.cpp src/controls.cpp src/minimap.cpp)
     target_link_libraries(blackkat_launcher PRIVATE rlImGui)
+    # ps2_ui.h (where the interface is drawn: OpenGL, or Metal on macOS). Only that header is used from here.
+    target_include_directories(blackkat_launcher PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/PS2Recomp/ps2xRuntime/include")
     target_compile_features(blackkat_launcher PRIVATE cxx_std_20)
 
     add_executable(blackkat
         src/main.cpp
+        src/map_reveal.cpp
+        src/mem_log.cpp
         src/overrides/blackkat_slus_20365.cpp
     )
+    # Native VU1 microprograms (docs/vu1.md). The file is kept out of the public repository, so it
+    # is built only when present; without it the runtime runs the microprograms as before.
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/overrides/blackkat_vu1_progs.cpp")
+        target_sources(blackkat PRIVATE src/overrides/blackkat_vu1_progs.cpp)
+    endif()
     target_link_libraries(blackkat PRIVATE ps2_runtime blackkat_launcher)
     target_include_directories(blackkat PRIVATE "${BKR_GENERATED_DIR}")
     target_compile_features(blackkat PRIVATE cxx_std_20)
+    # ARM hosts (Apple Silicon, aarch64 Linux): PS2Recomp maps the SSE intrinsics in its headers
+    # to NEON through sse2neon, but it sets the define and include path for its own directory
+    # only. The blackkat sources and the generated C++ include the same headers.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64|ARM64")
+        include(FetchContent)
+        FetchContent_GetProperties(sse2neon SOURCE_DIR bkr_sse2neon_dir)
+        if(NOT bkr_sse2neon_dir)
+            message(FATAL_ERROR "ARM host, but PS2Recomp did not fetch sse2neon")
+        endif()
+        target_compile_definitions(blackkat PRIVATE USE_SSE2NEON)
+        target_include_directories(blackkat PRIVATE "${bkr_sse2neon_dir}")
+    endif()
     set_target_properties(blackkat PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     )
+    if(APPLE)
+        # src/main.cpp declares the PGO flush hooks weak. The macOS linker only accepts an
+        # undefined weak symbol when it is told the name may be missing (-U); it is then null at
+        # run time in builds without instrumentation, as on Linux.
+        target_link_options(blackkat PRIVATE
+            "LINKER:-U,___llvm_profile_write_file"
+            "LINKER:-U,___gcov_dump")
+    endif()
 
     if(EXISTS "${BKR_REGISTER_CPP}")
         file(GLOB BKR_GENERATED_SOURCES CONFIGURE_DEPENDS "${BKR_GENERATED_DIR}/*.cpp")

@@ -15,10 +15,16 @@ struct Settings
     std::string elf;        // extracted SLUS_203.65 (game folder); empty = auto-detect
     bool gpu = true;        // GS renderer: GPU (OpenGL) or CPU
     bool vulkan = false;    // GPU renderer: false OpenGL (default), true Vulkan (falls back to GL on failure)
+#if defined(__APPLE__) && defined(__aarch64__)
+    bool metal = true;      // GPU renderer: Metal, the default on Apple Silicon (falls back to OpenGL on failure)
+#else
+    bool metal = false;     // GPU renderer: Metal (macOS on Apple Silicon only)
+#endif
     int scale = 1;          // internal resolution multiplier (GPU only), 1..4
     bool aa = false;        // anti-aliasing (FXAA) on the presented picture (Vulkan only)
     bool audio = true;      // host audio output
     bool movies = true;     // play FMVs (IPU) or skip them
+    bool vu1Native = true;  // native C++ versions of VU1 microprograms (PS2X_VU1_PROGS)
     bool fullscreen = false;
     bool widescreen = false; // aspect ratio: false 4:3 (original), true 16:9 (hor+ FOV, HUD stretched)
     int winW = 1280, winH = 896;

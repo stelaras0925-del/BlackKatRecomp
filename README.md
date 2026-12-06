@@ -44,6 +44,24 @@ git add third_party/PS2Recomp
 
 The next configure rebuilds `build/ps2recomp-src` when that SHA changes. Read [docs/ps2recomp.md](docs/ps2recomp.md) before moving the pin: a few upstream `CMakeLists.txt` files use `CMAKE_SOURCE_DIR`, and this repo compiles a symlink overlay rather than patching the submodule.
 
+## Build on macOS
+
+Apple Silicon Macs build natively with Apple Clang and Homebrew. Intel Macs are not supported. Requirements, differences from Linux and what is not ported yet are in [docs/macos.md](docs/macos.md).
+
+```bash
+brew install cmake ninja pkgconf ffmpeg
+brew install molten-vk vulkan-loader vulkan-headers glslang   # optional: Vulkan renderer
+
+git clone --recurse-submodules https://github.com/stelaras0925-del/BlackKatRecomp.git
+cd BlackKatRecomp
+
+tools/apply_patches.sh
+cmake --preset macos-release
+cmake --build --preset macos-release
+```
+
+Binaries land in `build/macos-release/bin/`. The rest of this README uses the Linux preset name; on macOS replace `linux-release` with `macos-release`.
+
 ## Build on Arch and CachyOS
 
 The Linux path is Clang + Ninja. PS2Recomp's own CI is where Linux is exercised upstream; day-to-day upstream testing is still mostly MSVC. Presets `linux-release` and `linux-debug` force Clang and Ninja. The top-level `CMakeLists.txt` adds `-msse4.1` on x86_64 because `ps2_runtime.h` includes `<smmintrin.h>`.
@@ -109,7 +127,7 @@ The first configure clones PS2Recomp's dependencies (raylib, Dear ImGui, rlImGui
 tools/extract_iso.sh /path/to/your.iso
 ```
 
-The script uses `7z` when it is installed, otherwise `xorriso`. It refuses to write `game/` unless `SLUS_203.65` is exactly 6,439,444 bytes and md5 `e6ea18b09f214dd276078872926ca10d`. It copies `SYSTEM.CNF`, that ELF, and `*.IRX` / `*.IMG` (including `IOPRP*.IMG`). It does not extract `FILES.VIV`, `NTSCVID.VIV`, `VID2.VIV`, `VID3.VIV`, or any other `.VIV`.
+The script uses `7z` when it is installed, otherwise `xorriso`, otherwise `bsdtar` (which is `/usr/bin/tar` on macOS). It refuses to write `game/` unless `SLUS_203.65` is exactly 6,439,444 bytes and md5 `e6ea18b09f214dd276078872926ca10d`. It copies `SYSTEM.CNF`, that ELF, and `*.IRX` / `*.IMG` (including `IOPRP*.IMG`). It does not extract `FILES.VIV`, `NTSCVID.VIV`, `VID2.VIV`, `VID3.VIV`, or any other `.VIV`.
 
 `game/` is gitignored. Leave it that way.
 
@@ -131,14 +149,15 @@ Until that file exists, configure prints that `blackkat` is built with an empty 
 
 Run `build/linux-release/bin/blackkat` with no arguments to open the launcher. It has these settings:
 
-- disc image path, with a Browse dialog through kdialog or zenity; the image is checked for `SLUS_203.65` and its md5;
+- disc image path, with a Browse dialog through kdialog or zenity (the system open panel on macOS); the image is checked for `SLUS_203.65` and its md5;
 - game folder, with an extract button that runs `tools/extract_iso.sh`;
-- renderer (GPU or CPU);
+- renderer (OpenGL, Vulkan or CPU; on macOS also Metal);
 - internal resolution (1x–4x, GPU only);
 - sound and movies;
-- fullscreen or window size.
+- fullscreen or window size;
+- native C++ VU1 programs (Display, Performance; on by default, config key `vu1_native`, the same as `PS2X_VU1_PROGS`).
 
-**Launch** saves the settings to `$XDG_CONFIG_HOME/blackkat/config.ini` (default `~/.config/blackkat/config.ini`) and starts the game.
+**Launch** saves the settings to `$XDG_CONFIG_HOME/blackkat/config.ini` (default `~/.config/blackkat/config.ini`; on macOS `~/Library/Application Support/blackkat/config.ini`) and starts the game.
 
 ```bash
 blackkat                         # launcher
@@ -148,16 +167,31 @@ blackkat --iso /path/game.iso --cpu --fullscreen
 blackkat game/SLUS_203.65 /path/game.iso               # classic mode: no launcher, no config
 ```
 
-Options: `--launcher`, `--play`, `--iso P`, `--elf P`, `--gpu`, `--cpu`, `--scale N`, `--fullscreen`, `--windowed[=WxH]`, `--audio`, `--no-audio`, `--movies`, `--no-movies`, `--help`.
+Options: `--launcher`, `--play`, `--iso P`, `--elf P`, `--gpu`, `--cpu`, `--opengl`, `--vulkan`, `--metal` (macOS), `--scale N`, `--fullscreen`, `--windowed[=WxH]`, `--audio`, `--no-audio`, `--movies`, `--no-movies`, `--help`.
+
+A list of everything built for the macOS port is in [docs/features.md](docs/features.md).
+
+In game, **F1** opens a debug menu with editors for health, gold, the inventory and the ship, cheats (infinite health, wind boost, no cannon reload, ...), a controls editor for keyboard and controller bindings, a value overlay, and a memory watch list and scanner. See [docs/debug-menu.md](docs/debug-menu.md).
 
 Command-line options override the config file. Environment variables that are already set override both:
 
 | Variable | Meaning |
 |---|---|
 | `PS2X_GS_GPU` | GPU renderer |
+| `PS2X_GS_BACKEND` | `cpu`, `gl`, `vulkan`, or `metal` (macOS, Apple Silicon) |
 | `PS2X_GS_SCALE` | internal resolution, 1–4 (GPU renderer) |
 | `PS2X_HOST_AUDIO` | sound |
 | `BLACKKAT_PLAY_FMV` | movies |
+| `BLACKKAT_FPS=<n>` or `unlimited` | experimental: game logic and rendering at that many frames per second (60, 90, 120, 144, 240, ...) or as fast as it runs (see [docs/framerate.md](docs/framerate.md)); also in the F1 menu, F6 toggles. `BLACKKAT_60FPS=1` is `BLACKKAT_FPS=60` |
+| `PS2X_METAL_WINDOW=0` | macOS, Metal renderer: draw the game window through OpenGL as before instead of straight from Metal (see [docs/macos.md](docs/macos.md)) |
+| `PS2X_METAL_UI=0` | macOS, Metal renderer: draw the F1 menu, the launcher, screenshots and the smoothing / interpolation pictures through OpenGL as before instead of Metal (see [docs/macos.md](docs/macos.md)) |
+| `PS2X_VU1_PROGS=0` | turn off the hand-written native versions of VU1 microprograms (on by default; bit-identical to the microprogram, see [docs/vu1.md](docs/vu1.md)) |
+| `PS2X_PRESENT_SYNC=0` | turn off present sync: latching each picture half a vertical blank after the emulated blank (on by default; see [docs/framerate.md](docs/framerate.md)) |
+| `PS2X_DEINTERLACE=field` | show interlaced screens one line-doubled field per blank, as before, instead of the whole frame (`weave`, the default; see [docs/framerate.md](docs/framerate.md)) |
+| `PS2X_EE_OVERCLOCK=<percent>` | emulated main CPU speed, 100 = a PS2 (see [docs/framerate.md](docs/framerate.md)) |
+| `BLACKKAT_REMOTE=<dir>` | remote control for tests: key presses, screenshots and memory access through files (see [docs/remote-control.md](docs/remote-control.md)) |
+| `BLACKKAT_UNLOCK_ISLANDS=1` | unlock every island on the sea chart (see [docs/debug-menu.md](docs/debug-menu.md)) |
+| `BLACKKAT_MEMLOG=1` or `=<seconds>` | log guest and host memory use every 5 (or N) seconds while in play, and the peaks on quit (see [docs/memory.md](docs/memory.md)) |
 | `PS2X_FULLSCREEN` | fullscreen |
 | `PS2X_WINDOW=WxH` | window size |
 | `BLACKKAT_ISO` | disc image path |
@@ -167,6 +201,8 @@ Command-line options override the config file. Environment variables that are al
 ## Ghidra
 
 The retail ELF is stripped (no `.symtab`). Boundaries need to come from Ghidra, not from the analyzer's jump scan.
+
+`tools/ghidra_export.sh` does the steps below without the GUI (headless import, analysis, export), applies `config/sdk_names.csv` and `config/missed_functions.csv`, and writes `build/ghidra/slus_203.65_recomp.toml` for `ps2_recomp`; `--recompile` also runs the recompiler. It needs the extension from step 1 installed.
 
 1. Install [ghidra-emotionengine-reloaded](https://github.com/chaoticgd/ghidra-emotionengine-reloaded) into Ghidra 12.1.2 (the processor module the project is developed against). Restart Ghidra so the PS2 Emotion Engine language appears.
 2. Import `game/SLUS_203.65`. Select the Emotion Engine processor from that extension when Ghidra asks for a language. Load address of this ELF is `0x00100000`; let Ghidra take the ELF program headers rather than typing a flat image base.

@@ -49,6 +49,49 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug"
       }
+    },
+    {
+      "name": "macos-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
+        "PS2X_BUILD_STUDIO": "OFF",
+        "PS2X_BUILD_TEST": "OFF",
+        "BKR_ENABLE_LTO": "OFF",
+        "PS2X_ENABLE_AGRESSIVE_LOGS": "OFF"
+      },
+      "vendor": {
+        "blackkat": {
+          "description": "Apple Clang + Ninja, Apple Silicon (arm64) only. Homebrew provides FFmpeg, the Vulkan loader, MoltenVK and glslang (see docs/macos.md)."
+        }
+      }
+    },
+    {
+      "name": "macos-release",
+      "displayName": "macOS Release (Apple Silicon, Apple Clang + Ninja)",
+      "description": "Optimized host build of the PS2Recomp tools, ps2xRuntime, and the blackkat launcher.",
+      "inherits": "macos-base",
+      "binaryDir": "${sourceDir}/build/macos-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "macos-debug",
+      "displayName": "macOS Debug (Apple Silicon, Apple Clang + Ninja)",
+      "description": "Debug host build of the PS2Recomp tools, ps2xRuntime, and the blackkat launcher.",
+      "inherits": "macos-base",
+      "binaryDir": "${sourceDir}/build/macos-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
     }
   ],
   "buildPresets": [
@@ -60,6 +103,16 @@
     {
       "name": "linux-debug",
       "configurePreset": "linux-debug",
+      "jobs": 0
+    },
+    {
+      "name": "macos-release",
+      "configurePreset": "macos-release",
+      "jobs": 0
+    },
+    {
+      "name": "macos-debug",
+      "configurePreset": "macos-debug",
       "jobs": 0
     }
   ]

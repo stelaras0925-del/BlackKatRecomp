@@ -9,3 +9,4 @@
 0005-ee-core-ipu-sched.patch
 0006-vulkan.patch
 0007-savestate-rtc.patch
+0008-macos-host.patch

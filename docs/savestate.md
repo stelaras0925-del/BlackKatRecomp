@@ -13,7 +13,8 @@ separate from the game's own memory-card saves.
 ## Where files go
 
 The default directory is `$XDG_DATA_HOME/blackkat/savestates`, or
-`~/.local/share/blackkat/savestates` if `XDG_DATA_HOME` is unset.
+`~/.local/share/blackkat/savestates` if `XDG_DATA_HOME` is unset
+(on macOS `~/Library/Application Support/blackkat/savestates`).
 
 `PS2X_SAVESTATE_PATH` overrides that directory (create it first). Use a path under `/tmp` for tests so the default dir is not written.
 

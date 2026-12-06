@@ -1,0 +1,2582 @@
+diff --git a/ps2xRuntime/include/ps2_host_platform.h b/ps2xRuntime/include/ps2_host_platform.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4d7b2fed20ed94183a5659d0ec26cd37b8c7bb9f
+--- /dev/null
++++ b/ps2xRuntime/include/ps2_host_platform.h
+@@ -0,0 +1,134 @@
++// ps2_host_platform.h - small host-OS helpers shared by the runtime (BlackKatRecomp macOS port).
++//
++// Linux keeps its existing behaviour; macOS gets the equivalents (/proc/self/exe ->
++// _NSGetExecutablePath). Header-only so it needs no CMake change.
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <system_error>
++#include <thread>
++
++#if !defined(_WIN32)
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
++
++#if defined(__APPLE__)
++#include <mach-o/dyld.h>
++#include <cstdint>
++#include <string>
++#endif
++
++namespace ps2x_host
++{
++    // Absolute path of the running executable, or an empty path when it cannot be found.
++    inline std::filesystem::path executablePath()
++    {
++        namespace fs = std::filesystem;
++        std::error_code ec;
++#if defined(__APPLE__)
++        uint32_t size = 0;
++        _NSGetExecutablePath(nullptr, &size);
++        std::string buf(size, '\0');
++        if (size == 0 || _NSGetExecutablePath(buf.data(), &size) != 0)
++            return {};
++        buf.resize(std::char_traits<char>::length(buf.c_str()));
++        fs::path p = fs::weakly_canonical(fs::path(buf), ec);
++        return ec ? fs::path(buf) : p;
++#elif defined(__linux__)
++        fs::path p = fs::read_symlink("/proc/self/exe", ec);
++        return ec ? fs::path() : p;
++#else
++        return {};
++#endif
++    }
++
++    // ---- Disc image in memory (PS2X_CD_IMAGE_IN_RAM, default on; =0 off) ---------------------------
++    // The whole disc image is mapped read-only and a background thread reads it in once, so disc
++    // reads become memory copies and never wait for the drive. The pages stay backed by the file:
++    // they do not count as memory the program owns, and the OS may drop them under memory pressure
++    // and read them again when needed.
++    struct DiscImage
++    {
++        std::filesystem::path path;
++        std::atomic<const uint8_t *> data{nullptr};
++        uint64_t size = 0;
++        std::atomic<uint64_t> loaded{0}; // bytes read in so far
++    };
++    inline DiscImage &discImage()
++    {
++        static DiscImage image;
++        return image;
++    }
++    // Call once, before the game starts reading. Returns false when switched off or on failure
++    // (reads then go to the file as before).
++    inline bool discImageLoad(const std::filesystem::path &path)
++    {
++#if defined(_WIN32)
++        (void)path;
++        return false;
++#else
++        if (const char *e = std::getenv("PS2X_CD_IMAGE_IN_RAM"); e && e[0] == '0')
++            return false;
++        DiscImage &image = discImage();
++        if (path.empty() || image.data.load(std::memory_order_acquire))
++            return false;
++        const int fd = ::open(path.string().c_str(), O_RDONLY);
++        if (fd < 0)
++            return false;
++        struct stat st {};
++        if (::fstat(fd, &st) != 0 || st.st_size <= 0)
++        {
++            ::close(fd);
++            return false;
++        }
++        const size_t size = static_cast<size_t>(st.st_size);
++        void *m = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
++        ::close(fd);
++        if (m == MAP_FAILED)
++        {
++            std::fprintf(stderr, "[disc] could not map %s; reading from the file instead\n", path.string().c_str());
++            return false;
++        }
++        ::madvise(m, size, MADV_WILLNEED);
++        image.path = path;
++        image.size = size;
++        image.data.store(static_cast<const uint8_t *>(m), std::memory_order_release);
++        std::fprintf(stderr, "[disc] image mapped into memory: %.0f MB (PS2X_CD_IMAGE_IN_RAM=0 disables)\n", size / 1048576.0);
++        std::thread([&image]() {
++            // Touch every page once, in order, so the whole image is in memory soon after start.
++            const auto t0 = std::chrono::steady_clock::now();
++            const uint8_t *const p = image.data.load(std::memory_order_acquire);
++            const uint64_t step = 4096;
++            volatile uint8_t sink = 0;
++            for (uint64_t o = 0; o < image.size; o += step)
++            {
++                sink = static_cast<uint8_t>(sink + p[o]);
++                if ((o & ((8u << 20) - 1u)) == 0)
++                    image.loaded.store(o, std::memory_order_relaxed);
++            }
++            image.loaded.store(image.size, std::memory_order_relaxed);
++            std::fprintf(stderr, "[disc] image read into memory in %.1f s\n",
++                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
++        }).detach();
++        return true;
++#endif
++    }
++    // The mapped image when `path` is the loaded disc image, else nullptr.
++    inline const uint8_t *discImageData(const std::filesystem::path &path, uint64_t &sizeOut)
++    {
++        DiscImage &image = discImage();
++        const uint8_t *const p = image.data.load(std::memory_order_acquire);
++        if (!p || path != image.path)
++            return nullptr;
++        sizeOut = image.size;
++        return p;
++    }
++}
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h b/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h
+index b1bb6d85151f5c997e46819e3fc021c45d119d36..40b05572580ed7d2e2f96d19d5e71166cda05cb7 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h
+@@ -1,5 +1,6 @@
+ #include <algorithm>
+ #include <cctype>
++#include "ps2_host_platform.h" // disc image in memory
+ 
+ namespace
+ {
+@@ -413,6 +414,18 @@ namespace
+         }
+ 
+         std::memset(dst, 0, byteCount);
++        {
++            // Disc image held in memory (ps2_host_platform.h): a copy, no file access. A read past
++            // the end leaves the rest zero, like the short file read below.
++            uint64_t imageSize = 0;
++            if (const uint8_t *image = ps2x_host::discImageData(path, imageSize))
++            {
++                if (offsetBytes < imageSize)
++                    std::memcpy(dst, image + offsetBytes, static_cast<size_t>(std::min<uint64_t>(byteCount, imageSize - offsetBytes)));
++                g_lastCdError = 0;
++                return true;
++            }
++        }
+         std::ifstream file(path, std::ios::binary);
+         if (!file.is_open())
+         {
+diff --git a/ps2xRuntime/src/lib/ps2_iop_host.cpp b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+index 8d46e03292de9c846294a620ef793451cb8010a3..1e8d715ca6f78ffb7788d9b2b20b4c32a3997229 100644
+--- a/ps2xRuntime/src/lib/ps2_iop_host.cpp
++++ b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+@@ -1,4 +1,5 @@
+ #include "ps2_iop_host.h"
++#include "ps2_host_platform.h" // disc image in memory
+ 
+ #include "ps2_runtime.h"
+ #include "ps2_stubs.h"
+@@ -307,7 +308,15 @@ uint64_t PS2IopHostAdapter::openHostFile(std::string_view path)
+ #if defined(_WIN32)
+     std::FILE *stream = ::_wfopen(hostPath.c_str(), L"rb");
+ #else
+-    std::FILE *stream = std::fopen(hostPath.string().c_str(), "rb");
++    // The disc image held in memory is opened as a memory stream; everything else as a file.
++    std::FILE *stream = nullptr;
++    {
++        uint64_t imageSize = 0;
++        if (const uint8_t *image = ps2x_host::discImageData(hostPath, imageSize))
++            stream = ::fmemopen(const_cast<uint8_t *>(image), static_cast<size_t>(imageSize), "rb");
++    }
++    if (!stream)
++        stream = std::fopen(hostPath.string().c_str(), "rb");
+ #endif
+     if (!stream)
+     {
+diff --git a/ps2xRuntime/src/lib/gs/gs_metal_device.h b/ps2xRuntime/src/lib/gs/gs_metal_device.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4bf06886c2c1d790d844ec52f35b8549718bafd1
+--- /dev/null
++++ b/ps2xRuntime/src/lib/gs/gs_metal_device.h
+@@ -0,0 +1,120 @@
++// Metal device layer for the GPU GS renderer (gs_gpu_backend.inl), macOS on Apple Silicon.
++//
++// gs_gpu_backend.inl holds all GS logic (VRAM coherency, render targets, texture cache, batching,
++// presentation). It reaches the graphics API through two paths: its original OpenGL calls, or,
++// when PS2X_GS_BACKEND=metal, the functions below. This header is plain C++ so the renderer can
++// stay a C++ file; the Objective-C++ implementation is gs_metal_device.mm.
++//
++// All functions must be called from one thread (the GSGpu worker). Work is recorded in order
++// into command buffers; only the two read functions wait for the GPU.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++#ifndef PS2X_GS_METAL
++#define PS2X_GS_METAL 0 // set by the build on macOS
++#endif
++
++namespace gsmtl
++{
++struct Device;
++
++enum class Format : uint8_t
++{
++    Color,   // RGBA16Float render target (rgb = c/255, a = A/128), dim x dim
++    Depth,   // Depth32Float render target, dim x dim
++    Texture, // RGBA8 decoded GS texture
++};
++
++// Blend factors / operations (the subset the GS renderer uses).
++enum : uint8_t { kZero, kOne, kSrc1Alpha, kOneMinusSrc1Alpha, kDstAlpha, kOneMinusDstAlpha, kConstAlpha, kOneMinusConstAlpha };
++enum : uint8_t { kOpAdd, kOpSubtract, kOpReverseSubtract };
++
++// Mirrors the "U" struct in the Metal shader: 4-byte scalars only, so both sides lay it out identically.
++struct Uniforms
++{
++    float invSizeX = 0, invSizeY = 0;
++    float rttScaleX = 1, rttScaleY = 1;
++    float rttEdgeX = 0, rttEdgeY = 0;
++    float rttMaxX = 1, rttMaxY = 1; // last valid sample position in a render-target texture
++    float fogR = 0, fogG = 0, fogB = 0;
++    float zmax = 0;
++    float rttTa0 = 0;
++    int32_t tme = 0, tfx = 0, tcc = 0, fge = 0;
++    int32_t ate = 0, atst = 0, aref = 0, atInv = 0;
++    int32_t date = 0, datm = 0, fba = 0, amsb = 0, ct16 = 0;
++    int32_t rtt = 0, rttWrapX = 0, rttWrapY = 0, rttCt24 = 0, rttAem = 0;
++};
++
++struct Draw
++{
++    uint32_t color = 0, depth = 0; // target handles
++    bool clearDepth = false;       // depth target was just created: clear it to 0 first
++    int scissorX = 0, scissorY = 0, scissorW = 0, scissorH = 0; // target pixels (already scaled)
++    uint8_t topology = 2;          // 0 points, 1 lines, 2 triangles
++    bool blend = false;
++    uint8_t srcFactor = kOne, dstFactor = kZero, blendOp = kOpAdd;
++    float blendAlpha = 0.0f;
++    uint8_t writeMask = 0xF;       // bit 0 r, 1 g, 2 b, 3 a
++    uint8_t depthFunc = 1;         // GS ZTST: 0 never, 1 always, 2 gequal, 3 greater
++    bool depthWrite = false;
++    uint32_t texture = 0;          // 0 = untextured
++    bool wrapClampS = false, wrapClampT = false, linear = false;
++    bool readsDest = false;        // shader needs the destination pixel (DATE / alpha MSB kept)
++    // Alpha-test AFAIL pass: the same vertices again with the test inverted.
++    bool secondPass = false;
++    uint8_t writeMask2 = 0;
++    bool depthWrite2 = false;
++    Uniforms u;
++};
++
++struct Stats
++{
++    uint64_t commits = 0, waits = 0, encoders = 0, pipelines = 0, draws = 0, stagedBytes = 0;
++    uint64_t waitNs = 0;
++};
++
++#if PS2X_GS_METAL
++// dim: native target size (1024). scale: internal resolution multiplier. Returns null when Metal
++// is unavailable; 'name' receives the device name.
++Device *create(int dim, int scale, bool resolveNearest, char *name, size_t nameLen);
++void destroy(Device *d);
++
++uint32_t textureCreate(Device *d, Format f, int w, int h);
++void textureDestroy(Device *d, uint32_t tex);
++// Replace the whole RGBA8 texture. Draws recorded earlier keep the previous contents.
++void textureUpload(Device *d, uint32_t tex, int w, int h, const void *rgba8);
++// Write native rows [fromRow, fromRow + rows) x [0, w) of a colour target from float RGBA
++// (scaled up with nearest when the scale is > 1). Ordered after earlier draws.
++void targetUpload(Device *d, uint32_t tex, int w, int fromRow, int rows, const float *rgba);
++// Wait for the GPU and read a native-resolution rectangle as float RGBA (downsampled when scaled).
++void targetRead(Device *d, uint32_t tex, int x, int y, int w, int h, float *rgba);
++// Wait for the GPU and read a rectangle of the scaled target (target pixels) as RGBA8.
++void targetReadScaled8(Device *d, uint32_t tex, int x, int y, int w, int h, uint8_t *rgba8);
++// vertices: 12 floats each (window x, y, z, fog | r, g, b, a | s, t, q, 0).
++void draw(Device *d, const Draw &dr, const float *vertices, uint32_t vertexCount);
++// Hand the recorded work to the GPU without waiting.
++void flush(Device *d);
++// The game window (ps2x_metal_window_attach): draw a rectangle of a colour target, or an RGBA8 frame made
++// on the CPU, into the window, letterboxed to aspect (width / height; 0 = the rectangle's own). False when
++// there is no usable window layer: the caller then hands the frame to the host as before.
++bool presentTarget(Device *d, uint32_t tex, int x, int y, int w, int h, float aspect);
++bool presentPixels(Device *d, const uint8_t *rgba8, int w, int h, float aspect);
++Stats stats(Device *d);
++#else
++inline Device *create(int, int, bool, char *, size_t) { return nullptr; }
++inline void destroy(Device *) {}
++inline uint32_t textureCreate(Device *, Format, int, int) { return 0; }
++inline void textureDestroy(Device *, uint32_t) {}
++inline void textureUpload(Device *, uint32_t, int, int, const void *) {}
++inline void targetUpload(Device *, uint32_t, int, int, int, const float *) {}
++inline void targetRead(Device *, uint32_t, int, int, int, int, float *) {}
++inline void targetReadScaled8(Device *, uint32_t, int, int, int, int, uint8_t *) {}
++inline void draw(Device *, const Draw &, const float *, uint32_t) {}
++inline void flush(Device *) {}
++inline bool presentTarget(Device *, uint32_t, int, int, int, int, float) { return false; }
++inline bool presentPixels(Device *, const uint8_t *, int, int, float) { return false; }
++inline Stats stats(Device *) { return {}; }
++#endif
++} // namespace gsmtl
+diff --git a/ps2xRuntime/src/lib/gs/gs_metal_device.mm b/ps2xRuntime/src/lib/gs/gs_metal_device.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..22b57f1ed6c4ead1f9f59e4925fce04952aa7ebb
+--- /dev/null
++++ b/ps2xRuntime/src/lib/gs/gs_metal_device.mm
+@@ -0,0 +1,2062 @@
++// Metal device layer for the GPU GS renderer. See gs_metal_device.h.
++//
++// Design:
++//  * Colour targets are RGBA16Float, depth is Depth32Float, decoded GS textures are RGBA8.
++//    Targets live in GPU-private memory; a read-back copies the rectangle into a CPU-visible
++//    buffer on the GPU first (readBack), because the GPU keeps render targets compressed.
++//  * Everything is recorded in call order into one open command buffer: draws go into a render
++//    pass that stays open while the colour/depth pair is unchanged; uploads go through a staging
++//    buffer and a blit pass, so they stay ordered behind earlier draws. Only targetRead /
++//    targetReadScaled8 commit and wait.
++//  * GS blending uses fixed-function dual-source blending, as the OpenGL path does. The
++//    destination tests (DATE, kept alpha MSB) read the framebuffer directly in the fragment
++//    shader (Apple GPU framebuffer fetch) instead of copying the destination first.
++#if !__has_feature(objc_arc)
++#error "gs_metal_device.mm must be compiled with -fobjc-arc"
++#endif
++
++#import <AppKit/AppKit.h>
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++#import <QuartzCore/CAMetalLayer.h>
++
++#include "gs_metal_device.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <vector>
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
++
++namespace gsmtl
++{
++namespace
++{
++NSString *const kShaderSource = @R"MSL(
++#include <metal_stdlib>
++using namespace metal;
++
++struct U
++{
++    float invSizeX, invSizeY;
++    float rttScaleX, rttScaleY;
++    float rttEdgeX, rttEdgeY;
++    float rttMaxX, rttMaxY;
++    float fogR, fogG, fogB;
++    float zmax;
++    float rttTa0;
++    int tme, tfx, tcc, fge;
++    int ate, atst, aref, atInv;
++    int date, datm, fba, amsb, ct16;
++    int rtt, rttWrapX, rttWrapY, rttCt24, rttAem;
++};
++
++struct VIn
++{
++    float4 pos [[attribute(0)]];   // window x, window y, z, fog
++    float4 color [[attribute(1)]]; // 0..255
++    float4 stq [[attribute(2)]];
++};
++
++struct VOut
++{
++    float4 position [[position]];
++    float4 color [[center_no_perspective]];
++    float3 stq [[center_no_perspective]];
++    float2 zfog [[center_no_perspective]];
++};
++
++struct VOutPoint
++{
++    float4 position [[position]];
++    float4 color [[center_no_perspective]];
++    float3 stq [[center_no_perspective]];
++    float2 zfog [[center_no_perspective]];
++    float size [[point_size]];
++};
++
++// GS row y is texture row y: the top of clip space is row 0.
++vertex VOut gs_vs(VIn in [[stage_in]], constant U &u [[buffer(1)]])
++{
++    VOut o;
++    float2 p = in.pos.xy * float2(u.invSizeX, u.invSizeY) * 2.0 - 1.0;
++    o.position = float4(p.x, -p.y, 0.0, 1.0);
++    o.color = in.color;
++    o.stq = in.stq.xyz;
++    o.zfog = in.pos.zw;
++    return o;
++}
++
++vertex VOutPoint gs_vs_point(VIn in [[stage_in]], constant U &u [[buffer(1)]])
++{
++    VOutPoint o;
++    float2 p = in.pos.xy * float2(u.invSizeX, u.invSizeY) * 2.0 - 1.0;
++    o.position = float4(p.x, -p.y, 0.0, 1.0);
++    o.color = in.color;
++    o.stq = in.stq.xyz;
++    o.zfog = in.pos.zw;
++    o.size = 1.0;
++    return o;
++}
++
++struct FOut
++{
++    float4 color [[color(0), index(0)]];
++    float4 factor [[color(0), index(1)]];
++    float depth [[depth(any)]];
++};
++
++static FOut gs_shade(VOut in, float dstA, constant U &u, texture2d<float> tex, sampler smp)
++{
++    float4 c = floor(in.color + 0.001);
++    if (u.tme != 0)
++    {
++        float2 st = in.stq.xy / max(fabs(in.stq.z), 1e-20);
++        float4 t;
++        if (u.rtt != 0)
++        {
++            st.x = (u.rttWrapX == 0) ? fract(st.x) : clamp(st.x, u.rttEdgeX, 1.0 - u.rttEdgeX);
++            st.y = (u.rttWrapY == 0) ? fract(st.y) : clamp(st.y, u.rttEdgeY, 1.0 - u.rttEdgeY);
++            float4 r = tex.sample(smp, min(st * float2(u.rttScaleX, u.rttScaleY), float2(u.rttMaxX, u.rttMaxY)), level(0));
++            t.rgb = floor(clamp(r.rgb, 0.0, 1.0) * 255.0 + 0.5);
++            if (u.rttCt24 != 0)
++                t.a = (u.rttAem != 0 && t.r + t.g + t.b == 0.0) ? 0.0 : u.rttTa0;
++            else
++                t.a = floor(clamp(r.a, 0.0, 2.0) * 128.0 + 0.5);
++            t.a = min(t.a, 255.0);
++        }
++        else
++            t = floor(tex.sample(smp, st, level(0)) * 255.0 + 0.5);
++        if (u.tfx == 0)
++        {
++            c.rgb = floor(t.rgb * c.rgb / 128.0);
++            c.a = (u.tcc != 0) ? floor(t.a * c.a / 128.0) : c.a;
++        }
++        else if (u.tfx == 1)
++        {
++            c.rgb = t.rgb;
++            c.a = (u.tcc != 0) ? t.a : c.a;
++        }
++        else if (u.tfx == 2)
++        {
++            c.rgb = floor(t.rgb * c.rgb / 128.0) + c.a;
++            c.a = (u.tcc != 0) ? t.a + c.a : c.a;
++        }
++        else
++        {
++            c.rgb = floor(t.rgb * c.rgb / 128.0) + c.a;
++            c.a = (u.tcc != 0) ? t.a : c.a;
++        }
++        c = clamp(c, 0.0, 255.0);
++    }
++    if (u.fge != 0)
++    {
++        float fog = in.zfog.y;
++        c.rgb = floor((fog * c.rgb + (255.0 - fog) * float3(u.fogR, u.fogG, u.fogB)) / 256.0);
++    }
++    if (u.ate != 0)
++    {
++        int a = int(c.a);
++        bool pass = true;
++        if (u.atst == 0) pass = false;
++        else if (u.atst == 2) pass = a < u.aref;
++        else if (u.atst == 3) pass = a <= u.aref;
++        else if (u.atst == 4) pass = a == u.aref;
++        else if (u.atst == 5) pass = a >= u.aref;
++        else if (u.atst == 6) pass = a > u.aref;
++        else if (u.atst == 7) pass = a != u.aref;
++        if (u.atInv != 0) pass = !pass;
++        if (!pass) discard_fragment();
++    }
++    if (u.date != 0)
++    {
++        bool msb = dstA >= 127.5;
++        if (msb != (u.datm != 0)) discard_fragment();
++    }
++    FOut o;
++    o.depth = min(max(in.zfog.x, 0.0), u.zmax) * (1.0 / 4294967296.0);
++    float sa = c.a;
++    if (u.fba != 0 && sa < 128.0) sa += 128.0;
++    if (u.amsb != 0) sa = (sa - 128.0 * floor(sa / 128.0)) + (dstA >= 127.5 ? 128.0 : 0.0);
++    if (u.ct16 != 0) sa = (sa >= 128.0) ? 128.0 : 0.0;
++    o.color = float4(c.rgb / 255.0, sa / 128.0);
++    o.factor = float4(0.0, 0.0, 0.0, c.a / 128.0);
++    return o;
++}
++
++fragment FOut gs_fs(VOut in [[stage_in]], constant U &u [[buffer(1)]], texture2d<float> tex [[texture(0)]],
++                    sampler smp [[sampler(0)]])
++{
++    return gs_shade(in, 0.0, u, tex, smp);
++}
++
++// Variant that reads the destination pixel (alpha = A/128), for DATE and the kept alpha MSB.
++fragment FOut gs_fs_fetch(VOut in [[stage_in]], float4 dst [[color(0)]], constant U &u [[buffer(1)]],
++                          texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]])
++{
++    return gs_shade(in, dst.a * 128.0, u, tex, smp);
++}
++
++// ---- copies between the native-size texture and a scaled target -------------------------
++struct BU
++{
++    int scale;
++    int mode;     // 0: scale up (nearest), 1: scale down (linear), 2: scale down (one sample), 3: 1:1, 4: to the window
++    float invDim; // 1 / native size
++    float sx, sy, sw, sh; // mode 4: source rectangle in source pixels
++    float dx, dy, dw, dh; //         destination rectangle in drawable pixels
++    float itx, ity;       //         1 / source texture size
++};
++
++struct BOut
++{
++    float4 position [[position]];
++};
++
++vertex BOut blit_vs(uint vid [[vertex_id]])
++{
++    BOut o;
++    float2 p = float2(float((vid << 1) & 2), float(vid & 2));
++    o.position = float4(p * 2.0 - 1.0, 0.0, 1.0);
++    return o;
++}
++
++fragment float4 blit_fs(BOut in [[stage_in]], constant BU &u [[buffer(1)]], texture2d<float> src [[texture(0)]],
++                        sampler smp [[sampler(0)]])
++{
++    if (u.mode == 0)
++        return src.read(uint2(in.position.xy) / uint(u.scale));
++    if (u.mode == 1)
++        return src.sample(smp, in.position.xy * u.invDim, level(0));
++    if (u.mode == 3) // same pixel, for the 8-bit picture copy (the target format clamps and rounds)
++        return float4(src.read(uint2(in.position.xy)).rgb, 1.0);
++    if (u.mode == 4) // the picture, stretched into the window's picture rectangle
++    {
++        float2 t = (in.position.xy - float2(u.dx, u.dy)) / float2(u.dw, u.dh);
++        float2 uv = (float2(u.sx, u.sy) + t * float2(u.sw, u.sh)) * float2(u.itx, u.ity);
++        return float4(src.sample(smp, uv, level(0)).rgb, 1.0);
++    }
++    return src.read(uint2(in.position.xy) * uint(u.scale) + uint(u.scale / 2));
++}
++)MSL";
++
++struct BlitUniforms
++{
++    int32_t scale = 1, mode = 0;
++    float invDim = 0;
++    float sx = 0, sy = 0, sw = 1, sh = 1;
++    float dx = 0, dy = 0, dw = 1, dh = 1;
++    float itx = 1, ity = 1;
++};
++
++struct Tex
++{
++    id<MTLTexture> t = nil;
++    Format fmt = Format::Texture;
++    int w = 0, h = 0;
++    bool needsClear = false; // depth target not cleared yet
++};
++
++constexpr size_t kChunkBytes = 16u << 20;
++constexpr uint32_t kMaxDrawsPerCommandBuffer = 2048;
++constexpr int kVertexBytes = 48;
++} // namespace
++
++struct Device
++{
++    id<MTLDevice> dev = nil;
++    id<MTLCommandQueue> queue = nil;
++    id<MTLFunction> vs = nil, vsPoint = nil, fs = nil, fsFetch = nil, blitVs = nil, blitFs = nil;
++    MTLVertexDescriptor *vdesc = nil;
++    id<MTLRenderPipelineState> blitPso = nil, blitPso8 = nil, blitPsoWin = nil;
++    id<MTLTexture> winPixels = nil; // the CPU-converted frame, when the window picture comes from GS memory
++    id<MTLDepthStencilState> dss[8] = {};
++    id<MTLSamplerState> smp[8] = {};
++    id<MTLTexture> dummy = nil, native = nil, picture8 = nil;
++    int dim = 1024, scale = 1;
++    bool resolveNearest = false;
++
++    std::unordered_map<uint32_t, Tex> tex;
++    uint32_t nextId = 1;
++    std::unordered_map<uint32_t, id<MTLRenderPipelineState>> pso;
++
++    // open work
++    id<MTLCommandBuffer> cb = nil, lastCb = nil;
++    id<MTLRenderCommandEncoder> enc = nil;
++    uint32_t encColor = 0, encDepth = 0;
++    uint32_t drawsInCb = 0;
++    // encoder state cache
++    uint32_t curPso = ~0u, curDss = ~0u, curSmp = ~0u, curTex = ~0u;
++    float curBlendAlpha = -1.0f;
++
++    // staging memory (vertices, uploads)
++    id<MTLBuffer> chunk = nil;
++    size_t chunkOff = 0;
++    NSMutableArray<id<MTLBuffer>> *cbChunks = nil;
++    NSMutableArray<id<MTLBuffer>> *pool = nil;
++    NSLock *poolLock = nil;
++
++    id<MTLBuffer> readBuf = nil; // CPU-visible copy of the rectangle being read back
++    Stats st;
++    bool errorLogged = false;
++};
++
++namespace
++{
++void endEncoder(Device *d)
++{
++    if (d->enc)
++    {
++        [d->enc endEncoding];
++        d->enc = nil;
++    }
++    d->encColor = d->encDepth = 0;
++    d->curPso = d->curDss = d->curSmp = d->curTex = ~0u;
++    d->curBlendAlpha = -1.0f;
++}
++
++id<MTLCommandBuffer> commandBuffer(Device *d)
++{
++    if (!d->cb)
++    {
++        d->cb = [d->queue commandBuffer];
++        d->cbChunks = [NSMutableArray array];
++        d->drawsInCb = 0;
++    }
++    return d->cb;
++}
++
++void commit(Device *d, bool wait)
++{
++    endEncoder(d);
++    if (d->cb)
++    {
++        NSMutableArray<id<MTLBuffer>> *used = d->cbChunks;
++        NSMutableArray<id<MTLBuffer>> *pool = d->pool;
++        NSLock *lock = d->poolLock;
++        [d->cb addCompletedHandler:^(id<MTLCommandBuffer>) {
++          [lock lock];
++          for (id<MTLBuffer> b in used)
++              if (pool.count < 8 && b.length == kChunkBytes)
++                  [pool addObject:b];
++          [lock unlock];
++        }];
++        [d->cb commit];
++        d->lastCb = d->cb;
++        d->cb = nil;
++        d->cbChunks = nil;
++        d->chunk = nil;
++        d->chunkOff = 0;
++        d->drawsInCb = 0;
++        ++d->st.commits;
++    }
++    if (wait && d->lastCb)
++    {
++        const auto t0 = std::chrono::steady_clock::now();
++        [d->lastCb waitUntilCompleted];
++        d->st.waitNs += static_cast<uint64_t>(
++            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
++        ++d->st.waits;
++        if (d->lastCb.status == MTLCommandBufferStatusError && !d->errorLogged)
++        {
++            d->errorLogged = true;
++            std::fprintf(stderr, "[gs:metal] command buffer failed: %s\n",
++                         d->lastCb.error ? d->lastCb.error.localizedDescription.UTF8String : "?");
++        }
++        d->lastCb = nil;
++    }
++}
++
++// Staging memory that lives until the open command buffer has run.
++uint8_t *stage(Device *d, size_t bytes, id<MTLBuffer> __strong &buf, size_t &offset)
++{
++    commandBuffer(d);
++    bytes = (bytes + 15u) & ~static_cast<size_t>(15u);
++    if (!d->chunk || d->chunkOff + bytes > d->chunk.length)
++    {
++        id<MTLBuffer> b = nil;
++        if (bytes <= kChunkBytes)
++        {
++            [d->poolLock lock];
++            if (d->pool.count > 0)
++            {
++                b = d->pool.lastObject;
++                [d->pool removeLastObject];
++            }
++            [d->poolLock unlock];
++        }
++        if (!b)
++            b = [d->dev newBufferWithLength:std::max(bytes, kChunkBytes) options:MTLResourceStorageModeShared];
++        d->chunk = b;
++        d->chunkOff = 0;
++        [d->cbChunks addObject:b];
++    }
++    buf = d->chunk;
++    offset = d->chunkOff;
++    d->chunkOff += bytes;
++    d->st.stagedBytes += bytes;
++    return static_cast<uint8_t *>(buf.contents) + offset;
++}
++
++id<MTLTexture> newTexture(Device *d, MTLPixelFormat pf, int w, int h, MTLTextureUsage usage, MTLStorageMode mode)
++{
++    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:static_cast<NSUInteger>(w)
++                                                                              height:static_cast<NSUInteger>(h)
++                                                                           mipmapped:NO];
++    td.usage = usage;
++    td.storageMode = mode;
++    return [d->dev newTextureWithDescriptor:td];
++}
++
++MTLBlendFactor blendFactor(uint8_t f)
++{
++    switch (f)
++    {
++    case kZero: return MTLBlendFactorZero;
++    case kOne: return MTLBlendFactorOne;
++    case kSrc1Alpha: return MTLBlendFactorSource1Alpha;
++    case kOneMinusSrc1Alpha: return MTLBlendFactorOneMinusSource1Alpha;
++    case kDstAlpha: return MTLBlendFactorDestinationAlpha;
++    case kOneMinusDstAlpha: return MTLBlendFactorOneMinusDestinationAlpha;
++    case kConstAlpha: return MTLBlendFactorBlendAlpha;
++    default: return MTLBlendFactorOneMinusBlendAlpha;
++    }
++}
++
++uint32_t pipelineKey(const Draw &dr, uint8_t mask)
++{
++    uint32_t k = mask & 0xFu;
++    k |= (dr.topology == 0 ? 1u : 0u) << 4;
++    k |= (dr.readsDest ? 1u : 0u) << 5;
++    if (dr.blend)
++        k |= (1u << 6) | (static_cast<uint32_t>(dr.srcFactor & 7u) << 7) | (static_cast<uint32_t>(dr.dstFactor & 7u) << 10) |
++             (static_cast<uint32_t>(dr.blendOp & 3u) << 13);
++    return k;
++}
++
++id<MTLRenderPipelineState> pipeline(Device *d, const Draw &dr, uint8_t mask, uint32_t key)
++{
++    auto it = d->pso.find(key);
++    if (it != d->pso.end())
++        return it->second;
++    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
++    pd.vertexFunction = dr.topology == 0 ? d->vsPoint : d->vs;
++    pd.fragmentFunction = dr.readsDest ? d->fsFetch : d->fs;
++    pd.vertexDescriptor = d->vdesc;
++    pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
++    MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[0];
++    ca.pixelFormat = MTLPixelFormatRGBA16Float;
++    MTLColorWriteMask wm = MTLColorWriteMaskNone;
++    if (mask & 1u) wm |= MTLColorWriteMaskRed;
++    if (mask & 2u) wm |= MTLColorWriteMaskGreen;
++    if (mask & 4u) wm |= MTLColorWriteMaskBlue;
++    if (mask & 8u) wm |= MTLColorWriteMaskAlpha;
++    ca.writeMask = wm;
++    if (dr.blend)
++    {
++        ca.blendingEnabled = YES;
++        ca.sourceRGBBlendFactor = blendFactor(dr.srcFactor);
++        ca.destinationRGBBlendFactor = blendFactor(dr.dstFactor);
++        ca.rgbBlendOperation = dr.blendOp == kOpSubtract ? MTLBlendOperationSubtract
++                               : (dr.blendOp == kOpReverseSubtract ? MTLBlendOperationReverseSubtract : MTLBlendOperationAdd);
++        ca.sourceAlphaBlendFactor = MTLBlendFactorOne;
++        ca.destinationAlphaBlendFactor = MTLBlendFactorZero;
++        ca.alphaBlendOperation = MTLBlendOperationAdd;
++    }
++    NSError *err = nil;
++    id<MTLRenderPipelineState> p = [d->dev newRenderPipelineStateWithDescriptor:pd error:&err];
++    if (!p)
++        std::fprintf(stderr, "[gs:metal] pipeline 0x%x failed: %s\n", key, err ? err.localizedDescription.UTF8String : "?");
++    d->pso.emplace(key, p);
++    ++d->st.pipelines;
++    return p;
++}
++
++// Render pass on (color, depth); depth == 0 means colour only (copies).
++id<MTLRenderCommandEncoder> renderPass(Device *d, id<MTLTexture> color, Tex *depth)
++{
++    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++    rp.colorAttachments[0].texture = color;
++    rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
++    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++    if (depth)
++    {
++        rp.depthAttachment.texture = depth->t;
++        rp.depthAttachment.loadAction = depth->needsClear ? MTLLoadActionClear : MTLLoadActionLoad;
++        rp.depthAttachment.clearDepth = 0.0;
++        rp.depthAttachment.storeAction = MTLStoreActionStore;
++        depth->needsClear = false;
++    }
++    ++d->st.encoders;
++    return [commandBuffer(d) renderCommandEncoderWithDescriptor:rp];
++}
++
++// One colour-only pass copying between the native texture and a scaled target.
++void scaleCopy(Device *d, id<MTLTexture> src, id<MTLTexture> dst, int mode, int x, int y, int w, int h,
++               id<MTLRenderPipelineState> pso = nil)
++{
++    id<MTLRenderCommandEncoder> e = renderPass(d, dst, nullptr);
++    BlitUniforms bu;
++    bu.scale = d->scale;
++    bu.mode = mode;
++    bu.invDim = 1.0f / static_cast<float>(d->dim);
++    [e setRenderPipelineState:pso ? pso : d->blitPso];
++    [e setScissorRect:(MTLScissorRect){static_cast<NSUInteger>(x), static_cast<NSUInteger>(y), static_cast<NSUInteger>(w),
++                                       static_cast<NSUInteger>(h)}];
++    [e setFragmentBytes:&bu length:sizeof(bu) atIndex:1];
++    [e setFragmentTexture:src atIndex:0];
++    [e setFragmentSamplerState:d->smp[4 | 3] atIndex:0]; // linear, clamp
++    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++    [e endEncoding];
++}
++
++// 16-bit float <-> 32-bit float, for the RGBA16Float targets.
++void floatToHalf(const float *src, void *dstBytes, size_t n)
++{
++    size_t i = 0;
++#if defined(__aarch64__)
++    auto *dst = static_cast<float16_t *>(dstBytes);
++    for (; i + 4u <= n; i += 4u)
++        vst1_f16(dst + i, vcvt_f16_f32(vld1q_f32(src + i)));
++    for (; i < n; ++i)
++        dst[i] = static_cast<float16_t>(src[i]);
++#else
++    auto *dst = static_cast<_Float16 *>(dstBytes);
++    for (; i < n; ++i)
++        dst[i] = static_cast<_Float16>(src[i]);
++#endif
++}
++
++void halfToFloat(const void *srcBytes, float *dst, size_t n)
++{
++    size_t i = 0;
++#if defined(__aarch64__)
++    const auto *src = static_cast<const float16_t *>(srcBytes);
++    for (; i + 4u <= n; i += 4u)
++        vst1q_f32(dst + i, vcvt_f32_f16(vld1_f16(src + i)));
++    for (; i < n; ++i)
++        dst[i] = static_cast<float>(src[i]);
++#else
++    const auto *src = static_cast<const _Float16 *>(srcBytes);
++    for (; i < n; ++i)
++        dst[i] = static_cast<float>(src[i]);
++#endif
++}
++
++// Read a rectangle back: the GPU copies it into a CPU-visible buffer (render targets are stored in a
++// GPU-compressed form, so reading the texture itself would decompress on the CPU), then wait for it.
++const uint8_t *readBack(Device *d, id<MTLTexture> src, int x, int y, int w, int h, size_t bytesPerPixel)
++{
++    const size_t need = static_cast<size_t>(w) * static_cast<size_t>(h) * bytesPerPixel;
++    if (!d->readBuf || d->readBuf.length < need)
++        d->readBuf = [d->dev newBufferWithLength:std::max<size_t>(need, 4u << 20) options:MTLResourceStorageModeShared];
++    id<MTLBlitCommandEncoder> blit = [commandBuffer(d) blitCommandEncoder];
++    [blit copyFromTexture:src
++                 sourceSlice:0
++                 sourceLevel:0
++                sourceOrigin:MTLOriginMake(static_cast<NSUInteger>(x), static_cast<NSUInteger>(y), 0)
++                  sourceSize:MTLSizeMake(static_cast<NSUInteger>(w), static_cast<NSUInteger>(h), 1)
++                    toBuffer:d->readBuf
++           destinationOffset:0
++      destinationBytesPerRow:static_cast<NSUInteger>(w) * bytesPerPixel
++    destinationBytesPerImage:need];
++    [blit endEncoding];
++    commit(d, true);
++    return static_cast<const uint8_t *>(d->readBuf.contents);
++}
++
++bool clampRect(int &x, int &y, int &w, int &h, int limitW, int limitH)
++{
++    const int x0 = std::max(x, 0), y0 = std::max(y, 0);
++    const int x1 = std::min(x + w, limitW), y1 = std::min(y + h, limitH);
++    if (x1 <= x0 || y1 <= y0)
++        return false;
++    x = x0;
++    y = y0;
++    w = x1 - x0;
++    h = y1 - y0;
++    return true;
++}
++} // namespace
++
++Device *create(int dim, int scale, bool resolveNearest, char *name, size_t nameLen)
++{
++    @autoreleasepool
++    {
++        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
++        if (!dev)
++        {
++            std::fprintf(stderr, "[gs:metal] no Metal device\n");
++            return nullptr;
++        }
++        // Reading the destination pixel in the fragment shader (framebuffer fetch) needs an Apple GPU.
++        if (!dev.hasUnifiedMemory || ![dev supportsFamily:MTLGPUFamilyApple4])
++        {
++            std::fprintf(stderr, "[gs:metal] %s is not an Apple Silicon GPU; the Metal renderer needs one\n", dev.name.UTF8String);
++            return nullptr;
++        }
++        if (name && nameLen)
++            std::snprintf(name, nameLen, "%s", dev.name.UTF8String);
++        NSError *err = nil;
++        MTLCompileOptions *opts = [MTLCompileOptions new];
++        // Same arithmetic as written (no fused multiply-add, no reassociation), as on the GL path.
++#if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
++        if (@available(macOS 15.0, *))
++            opts.mathMode = MTLMathModeSafe;
++        else
++#endif
++        {
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++            opts.fastMathEnabled = NO;
++#pragma clang diagnostic pop
++        }
++        id<MTLLibrary> lib = [dev newLibraryWithSource:kShaderSource options:opts error:&err];
++        if (!lib)
++        {
++            std::fprintf(stderr, "[gs:metal] shader compile failed:\n%s\n", err ? err.localizedDescription.UTF8String : "?");
++            return nullptr;
++        }
++        auto *d = new Device;
++        d->dev = dev;
++        d->dim = dim;
++        d->scale = scale < 1 ? 1 : scale;
++        d->resolveNearest = resolveNearest;
++        d->queue = [dev newCommandQueue];
++        d->vs = [lib newFunctionWithName:@"gs_vs"];
++        d->vsPoint = [lib newFunctionWithName:@"gs_vs_point"];
++        d->fs = [lib newFunctionWithName:@"gs_fs"];
++        d->fsFetch = [lib newFunctionWithName:@"gs_fs_fetch"];
++        d->blitVs = [lib newFunctionWithName:@"blit_vs"];
++        d->blitFs = [lib newFunctionWithName:@"blit_fs"];
++        d->pool = [NSMutableArray array];
++        d->poolLock = [NSLock new];
++
++        d->vdesc = [MTLVertexDescriptor vertexDescriptor];
++        for (int i = 0; i < 3; ++i)
++        {
++            d->vdesc.attributes[i].format = MTLVertexFormatFloat4;
++            d->vdesc.attributes[i].offset = static_cast<NSUInteger>(16 * i);
++            d->vdesc.attributes[i].bufferIndex = 0;
++        }
++        d->vdesc.layouts[0].stride = kVertexBytes;
++        d->vdesc.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
++
++        MTLRenderPipelineDescriptor *bp = [MTLRenderPipelineDescriptor new];
++        bp.vertexFunction = d->blitVs;
++        bp.fragmentFunction = d->blitFs;
++        bp.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
++        d->blitPso = [dev newRenderPipelineStateWithDescriptor:bp error:&err];
++        bp.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
++        d->blitPso8 = d->blitPso ? [dev newRenderPipelineStateWithDescriptor:bp error:&err] : nil;
++        bp.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
++        d->blitPsoWin = d->blitPso ? [dev newRenderPipelineStateWithDescriptor:bp error:&err] : nil;
++        if (!d->blitPso || !d->blitPso8)
++        {
++            std::fprintf(stderr, "[gs:metal] copy pipeline failed: %s\n", err ? err.localizedDescription.UTF8String : "?");
++            delete d;
++            return nullptr;
++        }
++
++        // Depth states: GS ZTST (never, always, gequal, greater) x depth write.
++        static const MTLCompareFunction kFuncs[4] = {MTLCompareFunctionNever, MTLCompareFunctionAlways,
++                                                     MTLCompareFunctionGreaterEqual, MTLCompareFunctionGreater};
++        for (int i = 0; i < 8; ++i)
++        {
++            MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
++            dd.depthCompareFunction = kFuncs[i & 3];
++            dd.depthWriteEnabled = (i & 4) ? YES : NO;
++            d->dss[i] = [dev newDepthStencilStateWithDescriptor:dd];
++        }
++        // Samplers: bit 0 clamp S, bit 1 clamp T, bit 2 linear.
++        for (int i = 0; i < 8; ++i)
++        {
++            MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
++            sd.sAddressMode = (i & 1) ? MTLSamplerAddressModeClampToEdge : MTLSamplerAddressModeRepeat;
++            sd.tAddressMode = (i & 2) ? MTLSamplerAddressModeClampToEdge : MTLSamplerAddressModeRepeat;
++            sd.minFilter = sd.magFilter = (i & 4) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
++            sd.mipFilter = MTLSamplerMipFilterNotMipmapped;
++            d->smp[i] = [dev newSamplerStateWithDescriptor:sd];
++        }
++        d->dummy = newTexture(d, MTLPixelFormatRGBA8Unorm, 1, 1, MTLTextureUsageShaderRead, MTLStorageModeShared);
++        const uint32_t white = 0xFFFFFFFFu;
++        [d->dummy replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&white bytesPerRow:4];
++        if (d->scale > 1)
++            d->native = newTexture(d, MTLPixelFormatRGBA16Float, dim, dim, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead,
++                                   MTLStorageModePrivate);
++        return d;
++    }
++}
++
++void destroy(Device *d)
++{
++    if (!d)
++        return;
++    @autoreleasepool
++    {
++        commit(d, true);
++        delete d;
++    }
++}
++
++uint32_t textureCreate(Device *d, Format f, int w, int h)
++{
++    @autoreleasepool
++    {
++        Tex t;
++        t.fmt = f;
++        t.w = w;
++        t.h = h;
++        if (f == Format::Color)
++            t.t = newTexture(d, MTLPixelFormatRGBA16Float, w, h, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead,
++                             MTLStorageModePrivate);
++        else if (f == Format::Depth)
++        {
++            t.t = newTexture(d, MTLPixelFormatDepth32Float, w, h, MTLTextureUsageRenderTarget, MTLStorageModePrivate);
++            t.needsClear = true;
++        }
++        const uint32_t id = d->nextId++;
++        d->tex.emplace(id, t);
++        return id;
++    }
++}
++
++void textureDestroy(Device *d, uint32_t tex)
++{
++    @autoreleasepool
++    {
++        if (tex == d->encColor || tex == d->encDepth)
++            endEncoder(d);
++        if (tex == d->curTex)
++            d->curTex = ~0u;
++        d->tex.erase(tex);
++    }
++}
++
++void textureUpload(Device *d, uint32_t tex, int w, int h, const void *rgba8)
++{
++    @autoreleasepool
++    {
++        auto it = d->tex.find(tex);
++        if (it == d->tex.end() || it->second.fmt != Format::Texture)
++            return;
++        // Always a new object: draws already recorded keep sampling the old one.
++        id<MTLTexture> t = newTexture(d, MTLPixelFormatRGBA8Unorm, w, h, MTLTextureUsageShaderRead, MTLStorageModeShared);
++        [t replaceRegion:MTLRegionMake2D(0, 0, static_cast<NSUInteger>(w), static_cast<NSUInteger>(h))
++             mipmapLevel:0
++               withBytes:rgba8
++             bytesPerRow:static_cast<NSUInteger>(w) * 4u];
++        it->second.t = t;
++        it->second.w = w;
++        it->second.h = h;
++        if (tex == d->curTex)
++            d->curTex = ~0u;
++    }
++}
++
++void targetUpload(Device *d, uint32_t tex, int w, int fromRow, int rows, const float *rgba)
++{
++    @autoreleasepool
++    {
++        auto it = d->tex.find(tex);
++        if (it == d->tex.end() || it->second.fmt != Format::Color || w <= 0 || rows <= 0)
++            return;
++        endEncoder(d);
++        const size_t n = static_cast<size_t>(w) * static_cast<size_t>(rows) * 4u;
++        id<MTLBuffer> buf = nil;
++        size_t off = 0;
++        floatToHalf(rgba, stage(d, n * 2u, buf, off), n);
++        id<MTLTexture> first = d->scale > 1 ? d->native : it->second.t;
++        id<MTLBlitCommandEncoder> blit = [commandBuffer(d) blitCommandEncoder];
++        [blit copyFromBuffer:buf
++                   sourceOffset:off
++              sourceBytesPerRow:static_cast<NSUInteger>(w) * 8u
++            sourceBytesPerImage:static_cast<NSUInteger>(w) * 8u * static_cast<NSUInteger>(rows)
++                     sourceSize:MTLSizeMake(static_cast<NSUInteger>(w), static_cast<NSUInteger>(rows), 1)
++                      toTexture:first
++               destinationSlice:0
++               destinationLevel:0
++              destinationOrigin:MTLOriginMake(0, static_cast<NSUInteger>(fromRow), 0)];
++        [blit endEncoding];
++        if (d->scale > 1)
++        {
++            const int S = d->scale;
++            scaleCopy(d, d->native, it->second.t, 0, 0, fromRow * S, w * S, rows * S);
++        }
++    }
++}
++
++void targetRead(Device *d, uint32_t tex, int x, int y, int w, int h, float *rgba)
++{
++    @autoreleasepool
++    {
++        auto it = d->tex.find(tex);
++        const size_t n = static_cast<size_t>(std::max(w, 0)) * static_cast<size_t>(std::max(h, 0)) * 4u;
++        if (it == d->tex.end() || it->second.fmt != Format::Color || n == 0)
++        {
++            std::fill(rgba, rgba + n, 0.0f);
++            return;
++        }
++        endEncoder(d);
++        id<MTLTexture> src = it->second.t;
++        if (d->scale > 1)
++        {
++            scaleCopy(d, it->second.t, d->native, d->resolveNearest ? 2 : 1, x, y, w, h);
++            src = d->native;
++        }
++        halfToFloat(readBack(d, src, x, y, w, h, 8u), rgba, n);
++    }
++}
++
++void targetReadScaled8(Device *d, uint32_t tex, int x, int y, int w, int h, uint8_t *rgba8)
++{
++    @autoreleasepool
++    {
++        auto it = d->tex.find(tex);
++        const size_t n = static_cast<size_t>(std::max(w, 0)) * static_cast<size_t>(std::max(h, 0)) * 4u;
++        if (it == d->tex.end() || it->second.fmt != Format::Color || n == 0)
++        {
++            std::memset(rgba8, 0, n);
++            return;
++        }
++        if (!clampRect(x, y, w, h, it->second.w, it->second.h) || static_cast<size_t>(w) * static_cast<size_t>(h) * 4u != n)
++        {
++            std::memset(rgba8, 0, n);
++            return;
++        }
++        // The GPU converts the rectangle to 8 bits per channel; the CPU then only copies bytes.
++        endEncoder(d);
++        if (!d->picture8 || static_cast<int>(d->picture8.width) != it->second.w || static_cast<int>(d->picture8.height) != it->second.h)
++            d->picture8 = newTexture(d, MTLPixelFormatRGBA8Unorm, it->second.w, it->second.h,
++                                     MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, MTLStorageModePrivate);
++        scaleCopy(d, it->second.t, d->picture8, 3, x, y, w, h, d->blitPso8);
++        std::memcpy(rgba8, readBack(d, d->picture8, x, y, w, h, 4u), n);
++    }
++}
++
++void draw(Device *d, const Draw &dr, const float *vertices, uint32_t vertexCount)
++{
++    @autoreleasepool
++    {
++        auto ci = d->tex.find(dr.color);
++        auto zi = d->tex.find(dr.depth);
++        if (vertexCount == 0 || ci == d->tex.end() || zi == d->tex.end() || ci->second.fmt != Format::Color ||
++            zi->second.fmt != Format::Depth)
++            return;
++        int sx = dr.scissorX, sy = dr.scissorY, sw = dr.scissorW, sh = dr.scissorH;
++        if (!clampRect(sx, sy, sw, sh, ci->second.w, ci->second.h))
++            return;
++
++        id<MTLBuffer> vbuf = nil;
++        size_t voff = 0;
++        const size_t vbytes = static_cast<size_t>(vertexCount) * kVertexBytes;
++        std::memcpy(stage(d, vbytes, vbuf, voff), vertices, vbytes);
++
++        if (!d->enc || d->encColor != dr.color || d->encDepth != dr.depth || zi->second.needsClear)
++        {
++            endEncoder(d);
++            d->enc = renderPass(d, ci->second.t, &zi->second);
++            d->encColor = dr.color;
++            d->encDepth = dr.depth;
++        }
++        id<MTLRenderCommandEncoder> e = d->enc;
++        [e setScissorRect:(MTLScissorRect){static_cast<NSUInteger>(sx), static_cast<NSUInteger>(sy), static_cast<NSUInteger>(sw),
++                                           static_cast<NSUInteger>(sh)}];
++        if (dr.blend && dr.blendAlpha != d->curBlendAlpha)
++        {
++            [e setBlendColorRed:0.0f green:0.0f blue:0.0f alpha:dr.blendAlpha];
++            d->curBlendAlpha = dr.blendAlpha;
++        }
++        id<MTLTexture> t = d->dummy;
++        uint32_t texId = 0;
++        if (dr.texture)
++        {
++            auto ti = d->tex.find(dr.texture);
++            if (ti != d->tex.end() && ti->second.t && ti->second.fmt != Format::Depth)
++            {
++                t = ti->second.t;
++                texId = dr.texture;
++            }
++        }
++        if (texId != d->curTex)
++        {
++            [e setFragmentTexture:t atIndex:0];
++            d->curTex = texId;
++        }
++        const uint32_t smp = (dr.wrapClampS ? 1u : 0u) | (dr.wrapClampT ? 2u : 0u) | (dr.linear ? 4u : 0u);
++        if (smp != d->curSmp)
++        {
++            [e setFragmentSamplerState:d->smp[smp] atIndex:0];
++            d->curSmp = smp;
++        }
++        [e setVertexBuffer:vbuf offset:voff atIndex:0];
++        const MTLPrimitiveType prim =
++            dr.topology == 0 ? MTLPrimitiveTypePoint : (dr.topology == 1 ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle);
++
++        auto pass = [&](uint8_t mask, bool depthWrite, const Uniforms &u) {
++            const uint32_t key = pipelineKey(dr, mask);
++            if (key != d->curPso)
++            {
++                id<MTLRenderPipelineState> p = pipeline(d, dr, mask, key);
++                if (!p)
++                    return;
++                [e setRenderPipelineState:p];
++                d->curPso = key;
++            }
++            const uint32_t dss = (dr.depthFunc & 3u) | (depthWrite ? 4u : 0u);
++            if (dss != d->curDss)
++            {
++                [e setDepthStencilState:d->dss[dss]];
++                d->curDss = dss;
++            }
++            [e setVertexBytes:&u length:sizeof(u) atIndex:1];
++            [e setFragmentBytes:&u length:sizeof(u) atIndex:1];
++            [e drawPrimitives:prim vertexStart:0 vertexCount:vertexCount];
++            ++d->st.draws;
++        };
++        pass(dr.writeMask, dr.depthWrite, dr.u);
++        if (dr.secondPass)
++        {
++            Uniforms u2 = dr.u;
++            u2.atInv = 1;
++            pass(dr.writeMask2, dr.depthWrite2, u2);
++        }
++        if (++d->drawsInCb >= kMaxDrawsPerCommandBuffer)
++            commit(d, false);
++    }
++}
++
++void flush(Device *d)
++{
++    @autoreleasepool
++    {
++        commit(d, false);
++    }
++}
++
++// ---- The game window (see ps2x_metal_window_attach below) ---------------------------------
++namespace
++{
++CAMetalLayer *g_winLayer = nil;          // created on the main thread, drawn to on the renderer thread
++std::atomic<bool> g_winUsable{false};    // attached, shown and the window is on screen
++std::atomic<uint64_t> g_winDumpAt{0};    // PS2X_METAL_WINDOW_DUMP: present number to save (0 = none)
++std::atomic<uint64_t> g_winPresents{0};
++std::atomic<double> g_winMinPresentS{0.0}; // ps2x_metal_set_present_interval: 0 = present at once
++
++// Draw src's rectangle into the window's next drawable, letterboxed to `aspect` (width / height).
++bool presentToWindow(Device *d, id<MTLTexture> src, float sx, float sy, float sw, float sh, float aspect)
++{
++    CAMetalLayer *layer = g_winLayer;
++    if (!layer || !d->blitPsoWin || !g_winUsable.load(std::memory_order_relaxed))
++        return false;
++    const auto t0 = std::chrono::steady_clock::now();
++    id<CAMetalDrawable> dr = [layer nextDrawable];
++    {
++        // PS2X_GS_GPU_STATS=1: how long the renderer thread waits for the window's drawables.
++        static const bool s_stats = []() { const char *e = std::getenv("PS2X_GS_GPU_STATS"); return e && e[0] == '1'; }();
++        static double s_sum = 0.0, s_max = 0.0;
++        static unsigned s_n = 0, s_none = 0;
++        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++        s_sum += ms;
++        s_max = std::max(s_max, ms);
++        s_none += dr ? 0u : 1u;
++        if (++s_n >= 300u)
++        {
++            if (s_stats)
++                std::fprintf(stderr, "[gs:metal:window] %u presents (%s): drawable wait %.2f ms average, %.1f ms longest, %u without a drawable\n",
++                             s_n, src == d->winPixels ? "from the CPU frame" : "from the render target", s_sum / s_n, s_max, s_none);
++            s_sum = s_max = 0.0;
++            s_n = s_none = 0;
++        }
++    }
++    if (!dr)
++        return false;
++    id<MTLTexture> dst = dr.texture;
++    const float W = static_cast<float>(dst.width), H = static_cast<float>(dst.height);
++    if (!(aspect > 0.1f))
++        aspect = sw / std::max(sh, 1.0f);
++    const float dh = std::min(H, W / aspect), dw = dh * aspect;
++    endEncoder(d);
++    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++    rp.colorAttachments[0].texture = dst;
++    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
++    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++    id<MTLRenderCommandEncoder> e = [commandBuffer(d) renderCommandEncoderWithDescriptor:rp];
++    BlitUniforms bu;
++    bu.mode = 4;
++    bu.sx = sx; bu.sy = sy; bu.sw = sw; bu.sh = sh;
++    bu.dx = (W - dw) * 0.5f; bu.dy = (H - dh) * 0.5f; bu.dw = dw; bu.dh = dh;
++    bu.itx = 1.0f / static_cast<float>(src.width); bu.ity = 1.0f / static_cast<float>(src.height);
++    [e setRenderPipelineState:d->blitPsoWin];
++    [e setViewport:(MTLViewport){bu.dx, bu.dy, bu.dw, bu.dh, 0.0, 1.0}];
++    [e setFragmentBytes:&bu length:sizeof(bu) atIndex:1];
++    [e setFragmentTexture:src atIndex:0];
++    [e setFragmentSamplerState:d->smp[4 | 3] atIndex:0]; // linear, clamp
++    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++    [e endEncoding];
++    const uint64_t n = g_winPresents.fetch_add(1, std::memory_order_relaxed) + 1u;
++    const uint64_t dumpAt = g_winDumpAt.load(std::memory_order_relaxed);
++    if (dumpAt != 0u && n == dumpAt)
++    {
++        // Test aid: what was drawn into the window, as a PPM (the layer is not framebuffer-only then).
++        const int w = static_cast<int>(dst.width), h = static_cast<int>(dst.height);
++        const uint8_t *px = static_cast<const uint8_t *>(readBack(d, dst, 0, 0, w, h, 4u));
++        if (const char *path = std::getenv("PS2X_METAL_WINDOW_DUMP"))
++        {
++            std::string file = path;
++            const size_t at = file.find('@');
++            if (at != std::string::npos)
++                file.resize(at);
++            if (FILE *f = std::fopen(file.c_str(), "wb"))
++            {
++                std::fprintf(f, "P6\n%d %d\n255\n", w, h);
++                for (int i = 0; i < w * h; ++i)
++                {
++                    const uint8_t rgb[3] = {px[i * 4 + 2], px[i * 4 + 1], px[i * 4 + 0]}; // BGRA
++                    std::fwrite(rgb, 1, 3, f);
++                }
++                std::fclose(f);
++                std::fprintf(stderr, "[gs:metal] window picture %dx%d (present %llu) written to %s\n", w, h, (unsigned long long)n, file.c_str());
++            }
++        }
++    }
++    {
++        // PS2X_GS_GPU_STATS=1: when each picture actually reached the screen (presentedTime), as a histogram
++        // of the intervals between pictures shown, plus pictures never shown. Logs the screen refresh once.
++        static const bool s_shownStats = []() { const char *e = std::getenv("PS2X_GS_GPU_STATS"); return e && e[0] == '1'; }();
++        if (s_shownStats)
++        {
++            static bool s_screenLogged = false;
++            if (!s_screenLogged)
++            {
++                s_screenLogged = true;
++                NSScreen *scr = nil;
++                if ([layer.delegate isKindOfClass:[NSView class]])
++                    scr = ((NSView *)layer.delegate).window.screen;
++                if (!scr)
++                    scr = [NSScreen mainScreen];
++                long maxFps = 0;
++                if (@available(macOS 12.0, *))
++                    maxFps = static_cast<long>(scr.maximumFramesPerSecond);
++                std::fprintf(stderr, "[gs:metal:shown] window screen \"%s\": maximumFramesPerSecond %ld (%s), drawable %lux%lu\n",
++                             scr ? scr.localizedName.UTF8String : "?", maxFps,
++                             scr == [NSScreen mainScreen] ? "main screen" : "not the main screen",
++                             (unsigned long)dst.width, (unsigned long)dst.height);
++            }
++            struct Shown
++            {
++                std::mutex m;
++                double last = 0.0, t0 = 0.0;
++                unsigned bins[10] = {};
++                unsigned never = 0, shown = 0;
++            };
++            static Shown *s_sh = new Shown();
++            if (@available(macOS 10.15.4, *))
++            {
++                [dr addPresentedHandler:^(id<MTLDrawable> drw) {
++                    const double pt = drw.presentedTime;
++                    std::lock_guard<std::mutex> lk(s_sh->m);
++                    if (pt == 0.0)
++                        ++s_sh->never;
++                    else
++                    {
++                        if (s_sh->last > 0.0 && pt > s_sh->last)
++                        {
++                            static const double edges[9] = {6, 10, 14, 19, 23, 27, 31, 36, 45};
++                            const double ms = (pt - s_sh->last) * 1000.0;
++                            int b = 0;
++                            while (b < 9 && ms >= edges[b])
++                                ++b;
++                            ++s_sh->bins[b];
++                        }
++                        s_sh->last = pt;
++                        ++s_sh->shown;
++                    }
++                    const double now = CACurrentMediaTime();
++                    if (s_sh->t0 == 0.0)
++                        s_sh->t0 = now;
++                    if (now - s_sh->t0 >= 5.0)
++                    {
++                        const unsigned *h = s_sh->bins;
++                        std::fprintf(stderr, "[gs:metal:shown] per 5 s: shown %u (%.1f/s), never shown %u | interval ms <6:%u 6-10:%u 10-14:%u 14-19:%u 19-23:%u 23-27:%u 27-31:%u 31-36:%u 36-45:%u >45:%u\n",
++                                     s_sh->shown, s_sh->shown / (now - s_sh->t0), s_sh->never,
++                                     h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9]);
++                        std::memset(s_sh->bins, 0, sizeof(s_sh->bins));
++                        s_sh->never = s_sh->shown = 0;
++                        s_sh->t0 = now;
++                    }
++                }];
++            }
++        }
++    }
++    const double minS = g_winMinPresentS.load(std::memory_order_relaxed);
++    if (minS > 0.0)
++    {
++        if (@available(macOS 10.15.4, *))
++            [commandBuffer(d) presentDrawable:dr afterMinimumDuration:minS];
++        else
++            [commandBuffer(d) presentDrawable:dr];
++    }
++    else
++        [commandBuffer(d) presentDrawable:dr];
++    commit(d, false);
++    return true;
++}
++} // namespace
++
++bool presentTarget(Device *d, uint32_t tex, int x, int y, int w, int h, float aspect)
++{
++    @autoreleasepool
++    {
++        auto it = d->tex.find(tex);
++        if (it == d->tex.end() || it->second.fmt != Format::Color || !clampRect(x, y, w, h, it->second.w, it->second.h))
++            return false;
++        return presentToWindow(d, it->second.t, static_cast<float>(x), static_cast<float>(y), static_cast<float>(w), static_cast<float>(h), aspect);
++    }
++}
++
++bool presentPixels(Device *d, const uint8_t *rgba8, int w, int h, float aspect)
++{
++    @autoreleasepool
++    {
++        if (!rgba8 || w <= 0 || h <= 0 || !g_winUsable.load(std::memory_order_relaxed))
++            return false;
++        if (!d->winPixels || static_cast<int>(d->winPixels.width) != w || static_cast<int>(d->winPixels.height) != h)
++            d->winPixels = newTexture(d, MTLPixelFormatRGBA8Unorm, w, h, MTLTextureUsageShaderRead, MTLStorageModeShared);
++        if (!d->winPixels)
++            return false;
++        // The previous frame's blit may still be queued: wait for it before the texture is overwritten.
++        if (d->lastCb)
++            [d->lastCb waitUntilCompleted];
++        [d->winPixels replaceRegion:MTLRegionMake2D(0, 0, static_cast<NSUInteger>(w), static_cast<NSUInteger>(h))
++                        mipmapLevel:0
++                          withBytes:rgba8
++                        bytesPerRow:static_cast<NSUInteger>(w) * 4u];
++        return presentToWindow(d, d->winPixels, 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), aspect);
++    }
++}
++
++Stats stats(Device *d)
++{
++    return d->st;
++}
++} // namespace gsmtl
++
++// ---- The game window ---------------------------------------------------------------------------
++// raylib owns the window and its OpenGL context. A view with a Metal layer is laid over the window's
++// content; while it is shown the renderer thread draws the game picture straight into it
++// (gsmtl::presentTarget / presentPixels) and nothing is read back or uploaded for the window. The view
++// takes no mouse events, and the keyboard stays with raylib's view underneath.
++@interface PS2XMetalView : NSView
++@end
++@implementation PS2XMetalView
++- (NSView *)hitTest:(NSPoint)point
++{
++    (void)point;
++    return nil;
++}
++- (BOOL)acceptsFirstResponder
++{
++    return NO;
++}
++@end
++
++namespace
++{
++PS2XMetalView *g_winView = nil;
++NSWindow *g_winWindow = nil;
++}
++
++// Main thread. nsWindow: the NSWindow of the game window. Returns 1 when the view is in place (hidden).
++extern "C" int ps2x_metal_window_attach(void *nsWindow)
++{
++    @autoreleasepool
++    {
++        if (g_winView)
++            return 1;
++        NSWindow *win = (__bridge NSWindow *)nsWindow;
++        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
++        if (!win || !win.contentView || !dev)
++            return 0;
++        CAMetalLayer *layer = [CAMetalLayer layer];
++        layer.device = dev;
++        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
++        layer.opaque = YES;
++        if (const char *dump = std::getenv("PS2X_METAL_WINDOW_DUMP"); dump && dump[0])
++        {
++            const char *at = std::strchr(dump, '@');
++            gsmtl::g_winDumpAt.store(at ? std::strtoull(at + 1, nullptr, 10) : 300u, std::memory_order_relaxed);
++            layer.framebufferOnly = NO;
++        }
++        else
++            layer.framebufferOnly = YES;
++        if (@available(macOS 10.13, *))
++            layer.displaySyncEnabled = NO; // the compositor still shows whole frames; the renderer thread must not wait for the display
++        PS2XMetalView *view = [[PS2XMetalView alloc] initWithFrame:win.contentView.bounds];
++        view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++        view.wantsLayer = YES;
++        view.layer = layer;
++        view.hidden = YES;
++        [win.contentView addSubview:view];
++        g_winView = view;
++        g_winWindow = win;
++        gsmtl::g_winLayer = layer;
++        std::fprintf(stderr, "[gs:metal] window layer attached (window number %ld)\n", static_cast<long>(win.windowNumber));
++        return 1;
++    }
++}
++
++// Main thread, once per window frame. show: the picture should come from Metal now. Keeps the layer's size
++// in step with the window. Returns bit 0 while the renderer may draw into the window (show, and the window
++// is on screen: a drawable would otherwise take a second to arrive), bit 1 while the window is on screen.
++extern "C" int ps2x_metal_window_sync(int show)
++{
++    @autoreleasepool
++    {
++        if (!g_winView)
++            return 0;
++        const bool onScreen = g_winWindow.visible && !g_winWindow.miniaturized &&
++                              (g_winWindow.occlusionState & NSWindowOcclusionStateVisible) != 0;
++        const bool usable = show != 0 && onScreen;
++        if (onScreen) // also while the main thread draws the picture itself (ps2x_metal_window_draw_pixels)
++        {
++            const CGFloat scale = g_winWindow.backingScaleFactor;
++            const CGSize want = CGSizeMake(std::max<CGFloat>(1, g_winView.bounds.size.width * scale),
++                                           std::max<CGFloat>(1, g_winView.bounds.size.height * scale));
++            CAMetalLayer *layer = gsmtl::g_winLayer;
++            if (layer.contentsScale != scale)
++                layer.contentsScale = scale;
++            if (layer.drawableSize.width != want.width || layer.drawableSize.height != want.height)
++                layer.drawableSize = want;
++            // Display sync follows the present interval: afterMinimumDuration needs it, and without an interval
++            // the renderer thread must not wait for the display.
++            const bool sync = gsmtl::g_winMinPresentS.load(std::memory_order_relaxed) > 0.0;
++            if (@available(macOS 10.13, *))
++                if (layer.displaySyncEnabled != sync)
++                    layer.displaySyncEnabled = sync;
++        }
++        gsmtl::g_winUsable.store(usable, std::memory_order_relaxed);
++        return (usable ? 1 : 0) | (onScreen ? 2 : 0);
++    }
++}
++
++// Any thread. seconds > 0: hold each window picture on screen at least that long (on display sync), so pictures
++// presented at a steady rate get the same number of refreshes each; 0: present at once (no display sync).
++extern "C" void ps2x_metal_set_present_interval(double seconds)
++{
++    gsmtl::g_winMinPresentS.store(seconds > 0.0 ? seconds : 0.0, std::memory_order_relaxed);
++}
++
++// Main thread. The view is shown once the renderer has drawn into it, hidden when the OpenGL path takes over.
++extern "C" void ps2x_metal_window_visible(int visible)
++{
++    if (g_winView && g_winView.hidden != (visible == 0))
++        g_winView.hidden = visible == 0;
++}
++
++
++// ---- The user interface over the game window (include/ps2_ui.h) -----------------------------------
++// A second view with a transparent Metal layer lies above the game picture. The main thread draws the
++// host interface into it (indexed triangles in Dear ImGui's layout) with its own command queue, so it
++// never touches the renderer thread's command stream; the window server blends the two layers. The view
++// is hidden while no interface is on screen.
++#include "ps2_ui.h"
++
++namespace
++{
++struct UiOverlay
++{
++    PS2XMetalView *view = nil;
++    NSWindow *window = nil;
++    CAMetalLayer *layer = nil;
++    id<MTLDevice> dev = nil;
++    id<MTLCommandQueue> queue = nil;
++    id<MTLRenderPipelineState> pso = nil, psoOpaque = nil;
++    id<MTLSamplerState> smp = nil;
++    NSMutableDictionary<NSNumber *, id<MTLTexture>> *tex = nil;
++    id<MTLTexture> frame[3] = {nil, nil, nil}; // pictures the main thread draws into the game layer itself
++    unsigned frameSlot = 0;
++    uint64_t frameSeq = ~0ull;
++    uint64_t nextTex = 1;
++    bool opaque = false;
++    unsigned drawsThisFrame = 0;
++    uint64_t frames = 0, dumpAt = 0;
++    bool captureNext = false;
++    std::vector<uint8_t> capture; // RGBA8 of the last captured frame
++    int captureW = 0, captureH = 0;
++};
++UiOverlay *g_ui = nullptr;
++
++const char *kUiShader = R"(
++#include <metal_stdlib>
++using namespace metal;
++struct VIn { float2 pos [[attribute(0)]]; float2 uv [[attribute(1)]]; float4 col [[attribute(2)]]; };
++struct VOut { float4 pos [[position]]; float2 uv; float4 col; };
++struct U { float4 xform; };
++vertex VOut uiV(VIn in [[stage_in]], constant U &u [[buffer(1)]])
++{
++    VOut o;
++    o.pos = float4(in.pos * u.xform.xy + u.xform.zw, 0.0, 1.0);
++    o.uv = in.uv;
++    o.col = in.col;
++    return o;
++}
++fragment float4 uiF(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]])
++{
++    return in.col * t.sample(s, in.uv);
++}
++)";
++}
++
++// Main thread, after ps2x_metal_window_attach (the interface goes above the game view). opaque: the layer
++// covers the window on its own (the launcher: no game picture below).
++extern "C" int ps2x_metal_ui_attach(void *nsWindow, int opaque)
++{
++    @autoreleasepool
++    {
++        if (g_ui)
++            return 1;
++        NSWindow *win = (__bridge NSWindow *)nsWindow;
++        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
++        if (!win || !win.contentView || !dev)
++            return 0;
++        NSError *err = nil;
++        id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kUiShader] options:nil error:&err];
++        if (!lib)
++        {
++            std::fprintf(stderr, "[gs:metal:ui] shader: %s\n", err ? err.localizedDescription.UTF8String : "?");
++            return 0;
++        }
++        MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
++        vd.attributes[0].format = MTLVertexFormatFloat2;
++        vd.attributes[0].offset = 0;
++        vd.attributes[0].bufferIndex = 0;
++        vd.attributes[1].format = MTLVertexFormatFloat2;
++        vd.attributes[1].offset = 8;
++        vd.attributes[1].bufferIndex = 0;
++        vd.attributes[2].format = MTLVertexFormatUChar4Normalized;
++        vd.attributes[2].offset = 16;
++        vd.attributes[2].bufferIndex = 0;
++        vd.layouts[0].stride = 20;
++        vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
++        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
++        pd.vertexFunction = [lib newFunctionWithName:@"uiV"];
++        pd.fragmentFunction = [lib newFunctionWithName:@"uiF"];
++        pd.vertexDescriptor = vd;
++        pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
++        // Straight-alpha colours over a cleared layer leave premultiplied colour, which is what the window
++        // server expects from a layer that is not opaque.
++        pd.colorAttachments[0].blendingEnabled = YES;
++        pd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
++        pd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
++        pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
++        pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
++        pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
++        pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
++        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
++        pd.colorAttachments[0].blendingEnabled = NO;
++        id<MTLRenderPipelineState> psoOpaque = pso ? [dev newRenderPipelineStateWithDescriptor:pd error:&err] : nil;
++        if (!pso || !psoOpaque)
++        {
++            std::fprintf(stderr, "[gs:metal:ui] pipeline: %s\n", err ? err.localizedDescription.UTF8String : "?");
++            return 0;
++        }
++        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
++        sd.minFilter = MTLSamplerMinMagFilterLinear;
++        sd.magFilter = MTLSamplerMinMagFilterLinear;
++        sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
++        sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
++
++        CAMetalLayer *layer = [CAMetalLayer layer];
++        layer.device = dev;
++        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
++        layer.opaque = opaque ? YES : NO;
++        UiOverlay *ui = new UiOverlay();
++        if (const char *dump = std::getenv("PS2X_METAL_UI_DUMP"); dump && dump[0])
++        {
++            const char *at = std::strchr(dump, '@');
++            ui->dumpAt = at ? std::strtoull(at + 1, nullptr, 10) : 30u;
++        }
++        layer.framebufferOnly = NO; // ps2x_metal_ui_capture_next reads a frame back
++        if (@available(macOS 10.13, *))
++            layer.displaySyncEnabled = NO;
++        PS2XMetalView *view = [[PS2XMetalView alloc] initWithFrame:win.contentView.bounds];
++        view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++        view.wantsLayer = YES;
++        view.layer = layer;
++        view.hidden = YES;
++        [win.contentView addSubview:view positioned:NSWindowAbove relativeTo:nil];
++        ui->view = view;
++        ui->window = win;
++        ui->layer = layer;
++        ui->dev = dev;
++        ui->queue = [dev newCommandQueue];
++        ui->pso = pso;
++        ui->psoOpaque = psoOpaque;
++        ui->smp = [dev newSamplerStateWithDescriptor:sd];
++        ui->tex = [NSMutableDictionary dictionary];
++        ui->opaque = opaque != 0;
++        g_ui = ui;
++        std::fprintf(stderr, "[gs:metal:ui] interface layer attached (window number %ld, %s)\n", static_cast<long>(win.windowNumber),
++                     opaque ? "opaque" : "over the game picture");
++        return 1;
++    }
++}
++
++extern "C" int ps2x_metal_ui_ready(void)
++{
++    return g_ui != nullptr ? 1 : 0;
++}
++
++extern "C" uint64_t ps2x_metal_ui_texture(uint64_t handle, const unsigned char *rgba, int width, int height)
++{
++    @autoreleasepool
++    {
++        UiOverlay *ui = g_ui;
++        if (!ui || !rgba || width <= 0 || height <= 0)
++            return handle;
++        // Always a new texture object: a frame that is still being drawn keeps the old one.
++        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++                                                                                      width:static_cast<NSUInteger>(width)
++                                                                                     height:static_cast<NSUInteger>(height)
++                                                                                  mipmapped:NO];
++        td.usage = MTLTextureUsageShaderRead;
++        td.storageMode = MTLStorageModeShared;
++        id<MTLTexture> t = [ui->dev newTextureWithDescriptor:td];
++        if (!t)
++            return handle;
++        [t replaceRegion:MTLRegionMake2D(0, 0, static_cast<NSUInteger>(width), static_cast<NSUInteger>(height))
++             mipmapLevel:0
++               withBytes:rgba
++             bytesPerRow:static_cast<NSUInteger>(width) * 4u];
++        if (handle == 0u)
++            handle = ui->nextTex++;
++        ui->tex[@(handle)] = t;
++        return handle;
++    }
++}
++
++extern "C" void ps2x_metal_ui_texture_free(uint64_t handle)
++{
++    @autoreleasepool
++    {
++        if (g_ui && handle != 0u)
++            [g_ui->tex removeObjectForKey:@(handle)];
++    }
++}
++
++// Main thread, once per window frame after the interface had its chance to draw: hides the layer when
++// nothing was drawn since the last call.
++extern "C" void ps2x_metal_ui_frame(void)
++{
++    UiOverlay *ui = g_ui;
++    if (!ui)
++        return;
++    if (ui->drawsThisFrame == 0u && !ui->view.hidden)
++        ui->view.hidden = YES;
++    ui->drawsThisFrame = 0u;
++}
++
++// Main thread. The next frame of the interface that is drawn is kept (RGBA8, the layer's pixel size) and can be
++// fetched with ps2x_metal_ui_captured afterwards: for screenshots of the interface.
++extern "C" void ps2x_metal_ui_capture_next(void)
++{
++    if (g_ui)
++        g_ui->captureNext = true;
++}
++extern "C" int ps2x_metal_ui_captured(const unsigned char **rgba, int *width, int *height)
++{
++    UiOverlay *ui = g_ui;
++    if (!ui || ui->capture.empty() || ui->captureNext)
++        return 0;
++    *rgba = ui->capture.data();
++    *width = ui->captureW;
++    *height = ui->captureH;
++    return 1;
++}
++
++extern "C" int ps2x_metal_ui_draw(const struct Ps2xUiFrame *f)
++{
++    @autoreleasepool
++    {
++        UiOverlay *ui = g_ui;
++        if (!ui || !f || f->w <= 0.0f || f->h <= 0.0f)
++            return 0;
++        size_t vtxBytes = 0, idxBytes = 0, cmdCount = 0;
++        for (uint32_t l = 0; l < f->listCount; ++l)
++        {
++            vtxBytes += static_cast<size_t>(f->lists[l].vtxCount) * 20u;
++            idxBytes += static_cast<size_t>(f->lists[l].idxCount) * 2u;
++            cmdCount += f->lists[l].cmdCount;
++        }
++        if (cmdCount == 0u || vtxBytes == 0u || idxBytes == 0u)
++            return 0; // nothing on screen: ps2x_metal_ui_frame hides the layer
++        ++ui->drawsThisFrame;
++        const bool onScreen = ui->window.visible && !ui->window.miniaturized &&
++                              (ui->window.occlusionState & NSWindowOcclusionStateVisible) != 0;
++        const bool needPixels = ui->captureNext || (ui->dumpAt != 0u && ui->frames + 1u == ui->dumpAt);
++        if (!onScreen && !needPixels)
++            return 0; // a drawable would take a second to arrive, and nobody sees it
++        const CGFloat scale = ui->window.backingScaleFactor;
++        const CGSize want = CGSizeMake(std::max<CGFloat>(1, ui->view.bounds.size.width * scale),
++                                       std::max<CGFloat>(1, ui->view.bounds.size.height * scale));
++        if (ui->layer.contentsScale != scale)
++            ui->layer.contentsScale = scale;
++        if (ui->layer.drawableSize.width != want.width || ui->layer.drawableSize.height != want.height)
++            ui->layer.drawableSize = want;
++        id<CAMetalDrawable> dr = onScreen ? [ui->layer nextDrawable] : nil;
++        id<MTLTexture> dst = dr ? dr.texture : nil;
++        if (!dst)
++        {
++            if (!needPixels)
++                return 0;
++            // Hidden window, and the frame is wanted as pixels (a screenshot in a test run): draw it off screen.
++            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++                                                                                          width:static_cast<NSUInteger>(want.width)
++                                                                                         height:static_cast<NSUInteger>(want.height)
++                                                                                      mipmapped:NO];
++            td.usage = MTLTextureUsageRenderTarget;
++            td.storageMode = MTLStorageModePrivate;
++            dst = [ui->dev newTextureWithDescriptor:td];
++            if (!dst)
++                return 0;
++        }
++        id<MTLBuffer> vb = [ui->dev newBufferWithLength:vtxBytes options:MTLResourceStorageModeShared];
++        id<MTLBuffer> ib = [ui->dev newBufferWithLength:idxBytes options:MTLResourceStorageModeShared];
++        if (!vb || !ib)
++            return 0;
++        {
++            uint8_t *vp = static_cast<uint8_t *>(vb.contents), *ip = static_cast<uint8_t *>(ib.contents);
++            for (uint32_t l = 0; l < f->listCount; ++l)
++            {
++                std::memcpy(vp, f->lists[l].vtx, static_cast<size_t>(f->lists[l].vtxCount) * 20u);
++                std::memcpy(ip, f->lists[l].idx, static_cast<size_t>(f->lists[l].idxCount) * 2u);
++                vp += static_cast<size_t>(f->lists[l].vtxCount) * 20u;
++                ip += static_cast<size_t>(f->lists[l].idxCount) * 2u;
++            }
++        }
++        const float W = static_cast<float>(dst.width), H = static_cast<float>(dst.height);
++        const float sx = W / f->w, sy = H / f->h; // interface units to pixels
++        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++        rp.colorAttachments[0].texture = dst;
++        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++        rp.colorAttachments[0].clearColor = ui->opaque ? MTLClearColorMake(0, 0, 0, 1) : MTLClearColorMake(0, 0, 0, 0);
++        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++        id<MTLCommandBuffer> cb = [ui->queue commandBuffer];
++        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
++        [e setRenderPipelineState:ui->pso];
++        [e setViewport:(MTLViewport){0.0, 0.0, W, H, 0.0, 1.0}];
++        const float xform[4] = {2.0f / f->w, -2.0f / f->h, -1.0f - f->x * 2.0f / f->w, 1.0f + f->y * 2.0f / f->h};
++        [e setVertexBytes:xform length:sizeof(xform) atIndex:1];
++        [e setFragmentSamplerState:ui->smp atIndex:0];
++        size_t vtxBase = 0, idxBase = 0;
++        for (uint32_t l = 0; l < f->listCount; ++l)
++        {
++            const Ps2xUiList &list = f->lists[l];
++            [e setVertexBuffer:vb offset:vtxBase atIndex:0];
++            for (uint32_t c = 0; c < list.cmdCount; ++c)
++            {
++                const Ps2xUiCmd &cmd = list.cmds[c];
++                const float x0 = std::max(0.0f, (cmd.clipX0 - f->x) * sx), y0 = std::max(0.0f, (cmd.clipY0 - f->y) * sy);
++                const float x1 = std::min(W, (cmd.clipX1 - f->x) * sx), y1 = std::min(H, (cmd.clipY1 - f->y) * sy);
++                if (x1 <= x0 || y1 <= y0)
++                    continue;
++                id<MTLTexture> t = ui->tex[@(cmd.texture)];
++                if (!t || static_cast<size_t>(cmd.idxOffset) + cmd.elemCount > list.idxCount)
++                    continue;
++                MTLScissorRect sc;
++                sc.x = static_cast<NSUInteger>(x0);
++                sc.y = static_cast<NSUInteger>(y0);
++                sc.width = std::max<NSUInteger>(1, static_cast<NSUInteger>(x1) - sc.x);
++                sc.height = std::max<NSUInteger>(1, static_cast<NSUInteger>(y1) - sc.y);
++                [e setScissorRect:sc];
++                [e setFragmentTexture:t atIndex:0];
++                [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle
++                              indexCount:cmd.elemCount
++                               indexType:MTLIndexTypeUInt16
++                             indexBuffer:ib
++                       indexBufferOffset:idxBase + static_cast<size_t>(cmd.idxOffset) * 2u
++                           instanceCount:1
++                              baseVertex:static_cast<NSInteger>(cmd.vtxOffset)
++                            baseInstance:0];
++            }
++            vtxBase += static_cast<size_t>(list.vtxCount) * 20u;
++            idxBase += static_cast<size_t>(list.idxCount) * 2u;
++        }
++        [e endEncoding];
++        const uint64_t n = ++ui->frames;
++        const bool dump = ui->dumpAt != 0u && n == ui->dumpAt;
++        if (dump || ui->captureNext)
++        {
++            // Keep what was drawn (ps2x_metal_ui_capture_next, or the test aid PS2X_METAL_UI_DUMP=<file.ppm>[@<frame>]).
++            const int w = static_cast<int>(dst.width), h = static_cast<int>(dst.height);
++            id<MTLBuffer> rb = [ui->dev newBufferWithLength:static_cast<NSUInteger>(w) * h * 4u options:MTLResourceStorageModeShared];
++            id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
++            [b copyFromTexture:dst sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
++                      toBuffer:rb destinationOffset:0 destinationBytesPerRow:static_cast<NSUInteger>(w) * 4u destinationBytesPerImage:static_cast<NSUInteger>(w) * h * 4u];
++            [b endEncoding];
++            if (dr)
++                [cb presentDrawable:dr];
++            [cb commit];
++            [cb waitUntilCompleted];
++            const uint8_t *px = static_cast<const uint8_t *>(rb.contents);
++            ui->capture.resize(static_cast<size_t>(w) * h * 4u);
++            for (int i = 0; i < w * h; ++i)
++            {
++                // BGRA (premultiplied where the layer is transparent) to RGBA, opaque
++                ui->capture[i * 4 + 0] = px[i * 4 + 2];
++                ui->capture[i * 4 + 1] = px[i * 4 + 1];
++                ui->capture[i * 4 + 2] = px[i * 4 + 0];
++                ui->capture[i * 4 + 3] = 255u;
++            }
++            ui->captureW = w;
++            ui->captureH = h;
++            ui->captureNext = false;
++            if (dump)
++            {
++                std::string file = std::getenv("PS2X_METAL_UI_DUMP");
++                if (const size_t at = file.find('@'); at != std::string::npos)
++                    file.resize(at);
++                if (FILE *fp = std::fopen(file.c_str(), "wb"))
++                {
++                    std::fprintf(fp, "P6\n%d %d\n255\n", w, h);
++                    for (int i = 0; i < w * h; ++i)
++                        std::fwrite(&ui->capture[static_cast<size_t>(i) * 4u], 1, 3, fp);
++                    std::fclose(fp);
++                    std::fprintf(stderr, "[gs:metal:ui] interface picture %dx%d (frame %llu) written to %s\n", w, h, (unsigned long long)n, file.c_str());
++                }
++            }
++        }
++        else
++        {
++            [cb presentDrawable:dr];
++            [cb commit];
++        }
++        if (dr && ui->view.hidden)
++            ui->view.hidden = NO;
++        return 1;
++    }
++}
++
++namespace
++{
++// Draws a rectangle of `t` into the game picture's layer (main thread). src in pixels of t, dst in units of
++// a winW x winH window; the rest of the window is black.
++int uiDrawToGameLayer(UiOverlay *ui, id<MTLTexture> t, const float src[4], const float dst[4], float winW, float winH)
++{
++    CAMetalLayer *layer = gsmtl::g_winLayer;
++    if (!layer || !t || winW <= 0.0f || winH <= 0.0f)
++        return 0;
++    id<CAMetalDrawable> dr = [layer nextDrawable];
++    if (!dr)
++        return 0;
++    const float tw = static_cast<float>(t.width), th = static_cast<float>(t.height);
++    const float u0 = src[0] / tw, v0 = src[1] / th, u1 = (src[0] + src[2]) / tw, v1 = (src[1] + src[3]) / th;
++    struct V { float x, y, u, v; uint8_t c[4]; };
++    const V quad[4] = {{dst[0], dst[1], u0, v0, {255, 255, 255, 255}}, {dst[0] + dst[2], dst[1], u1, v0, {255, 255, 255, 255}},
++                       {dst[0], dst[1] + dst[3], u0, v1, {255, 255, 255, 255}}, {dst[0] + dst[2], dst[1] + dst[3], u1, v1, {255, 255, 255, 255}}};
++    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++    rp.colorAttachments[0].texture = dr.texture;
++    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
++    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++    id<MTLCommandBuffer> cb = [ui->queue commandBuffer];
++    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
++    [e setRenderPipelineState:ui->psoOpaque];
++    const float xform[4] = {2.0f / winW, -2.0f / winH, -1.0f, 1.0f};
++    [e setVertexBytes:quad length:sizeof(quad) atIndex:0];
++    [e setVertexBytes:xform length:sizeof(xform) atIndex:1];
++    [e setFragmentSamplerState:ui->smp atIndex:0];
++    [e setFragmentTexture:t atIndex:0];
++    [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
++    [e endEncoding];
++    [cb presentDrawable:dr];
++    [cb commit];
++    return 1;
++}
++}
++
++// Main thread: draws width x height RGBA8 pixels into the game picture's layer, for the frames the renderer
++// thread does not draw there itself (pictures the main thread composes: camera smoothing, interpolation).
++// seq changes when the pixels do. src: rectangle in pixels; dst: rectangle in units of a winW x winH window.
++extern "C" int ps2x_metal_window_draw_pixels(const unsigned char *rgba, int width, int height, uint64_t seq, const float src[4],
++                                             const float dst[4], float winW, float winH)
++{
++    @autoreleasepool
++    {
++        UiOverlay *ui = g_ui;
++        if (!ui || !rgba || width <= 0 || height <= 0)
++            return 0;
++        id<MTLTexture> t = ui->frame[ui->frameSlot];
++        if (seq != ui->frameSeq || !t)
++        {
++            // The next of three textures: the frame before this one may still be on its way to the screen.
++            ui->frameSlot = (ui->frameSlot + 1u) % 3u;
++            t = ui->frame[ui->frameSlot];
++            if (!t || static_cast<int>(t.width) != width || static_cast<int>(t.height) != height)
++            {
++                MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++                                                                                              width:static_cast<NSUInteger>(width)
++                                                                                             height:static_cast<NSUInteger>(height)
++                                                                                          mipmapped:NO];
++                td.usage = MTLTextureUsageShaderRead;
++                td.storageMode = MTLStorageModeShared;
++                t = [ui->dev newTextureWithDescriptor:td];
++                ui->frame[ui->frameSlot] = t;
++            }
++            if (!t)
++                return 0;
++            [t replaceRegion:MTLRegionMake2D(0, 0, static_cast<NSUInteger>(width), static_cast<NSUInteger>(height))
++                 mipmapLevel:0
++                   withBytes:rgba
++                 bytesPerRow:static_cast<NSUInteger>(width) * 4u];
++            ui->frameSeq = seq;
++        }
++        return uiDrawToGameLayer(ui, t, src, dst, winW, winH);
++    }
++}
++
++// ---- Pictures composed on the main thread (frame interpolation, PS2X_INTERP) -------------------------
++// The passes of ps2_runtime.cpp's ipFrame() as Metal fragment functions: eight RGBA8 textures the passes
++// read and write, run on the interface's command queue (so in call order), the result drawn into the game
++// picture's layer by ps2x_metal_mc_show. Fragment positions are pixel centres with the origin top left,
++// and texture row 0 is the top row, so every pass sees the frame the way it was uploaded.
++namespace
++{
++const char *kMcShader = R"(
++#include <metal_stdlib>
++using namespace metal;
++struct FV { float4 pos [[position]]; };
++struct P { float4 a, b, c, d; };
++constexpr sampler ls(filter::linear, address::clamp_to_edge);
++vertex FV mcV(uint vid [[vertex_id]])
++{
++    FV o;
++    float2 xy = float2(float((vid << 1) & 2), float(vid & 2));
++    o.pos = float4(xy * 2.0 - 1.0, 0.0, 1.0);
++    return o;
++}
++// program 0: quarter-size luminance. a.xy = source size
++fragment float4 mcDown(FV in [[stage_in]], constant P &u [[buffer(0)]], texture2d<float> src [[texture(0)]])
++{
++    float2 texSize = u.a.xy;
++    float2 o = floor(in.pos.xy) * 4.0;
++    float3 c = src.sample(ls, (o + float2(1.0, 1.0)) / texSize).rgb + src.sample(ls, (o + float2(3.0, 1.0)) / texSize).rgb
++             + src.sample(ls, (o + float2(1.0, 3.0)) / texSize).rgb + src.sample(ls, (o + float2(3.0, 3.0)) / texSize).rgb;
++    float l = dot(c * 0.25, float3(0.299, 0.587, 0.114));
++    return float4(l, l, l, 1.0);
++}
++static float meSad(texture2d<float> lumPrev, texture2d<float> lumCurr, float2 lumSize, float2 b, float2 v)
++{
++    float s = 0.0;
++    for (int j = 0; j < 4; j++)
++        for (int i = 0; i < 4; i++)
++        {
++            float2 p = b + float2(float(2 * i + 1), float(2 * j + 1));
++            s += abs(lumCurr.sample(ls, p / lumSize).r - lumPrev.sample(ls, (p - v) / lumSize).r);
++        }
++    return s;
++}
++// program 1: block motion estimation. a.xy = luminance size, a.z = radius, a.w = lambda, b.x = zthr
++fragment float4 mcMe(FV in [[stage_in]], constant P &u [[buffer(0)]], texture2d<float> lumPrev [[texture(0)]], texture2d<float> lumCurr [[texture(1)]])
++{
++    float2 lumSize = u.a.xy;
++    float radius = u.a.z, lambda = u.a.w, zthr = u.b.x;
++    float2 b = floor(in.pos.xy) * 4.0 - 2.0;
++    float c0 = meSad(lumPrev, lumCurr, lumSize, b, float2(0.0));
++    float best = c0;
++    float2 bv = float2(0.0);
++    int R = int(radius);
++    for (int y = -R; y <= R; y += 2)
++        for (int x = -R; x <= R; x += 2)
++        {
++            float2 v = float2(float(x), float(y));
++            float c = meSad(lumPrev, lumCurr, lumSize, b, v) + lambda * length(v);
++            if (c < best) { best = c; bv = v; }
++        }
++    float2 cv = bv;
++    for (int y = -1; y <= 1; y++)
++        for (int x = -1; x <= 1; x++)
++        {
++            float2 v = cv + float2(float(x), float(y));
++            float c = meSad(lumPrev, lumCurr, lumSize, b, v) + lambda * length(v);
++            if (c < best) { best = c; bv = v; }
++        }
++    cv = bv;
++    for (int y = -1; y <= 1; y++)
++        for (int x = -1; x <= 1; x++)
++        {
++            float2 v = cv + 0.5 * float2(float(x), float(y));
++            float c = meSad(lumPrev, lumCurr, lumSize, b, v) + lambda * length(v);
++            if (c < best) { best = c; bv = v; }
++        }
++    if (c0 <= best + zthr)
++        bv = float2(0.0);
++    bv = clamp(bv, float2(-31.75), float2(31.75));
++    return float4((bv * 4.0 + 128.0) / 255.0, clamp(best, 0.0, 1.0), 1.0);
++}
++static float2 medV(texture2d<float> mot, float2 motSize, float2 p)
++{
++    float2 c = mot.sample(ls, (clamp(p, float2(0.0), motSize - 1.0) + 0.5) / motSize).rg;
++    return (c * 255.0 - 128.0) * 0.25;
++}
++// program 2: vector median of the 3x3 neighbourhood. a.xy = motion field size
++fragment float4 mcMed(FV in [[stage_in]], constant P &u [[buffer(0)]], texture2d<float> mot [[texture(0)]])
++{
++    float2 motSize = u.a.xy;
++    float2 c = floor(in.pos.xy);
++    float2 v[9];
++    int k = 0;
++    for (int j = -1; j <= 1; j++)
++        for (int i = -1; i <= 1; i++)
++        {
++            v[k] = medV(mot, motSize, c + float2(float(i), float(j)));
++            k++;
++        }
++    float bd = 1e9;
++    float2 bv = v[4];
++    for (int a = 0; a < 9; a++)
++    {
++        float d = 0.0;
++        for (int q = 0; q < 9; q++)
++            d += length(v[a] - v[q]);
++        if (d < bd) { bd = d; bv = v[a]; }
++    }
++    return float4((bv * 4.0 + 128.0) / 255.0, 0.0, 1.0);
++}
++static float compCost(texture2d<float> prevTex, texture2d<float> currTex, float2 texSize, float t, float2 p, float2 v)
++{
++    float c = 0.0;
++    for (int k = 0; k < 5; k++)
++    {
++        float2 o = (k == 0) ? float2(0.0) : (k == 1) ? float2(2.0, 0.0) : (k == 2) ? float2(-2.0, 0.0) : (k == 3) ? float2(0.0, 2.0) : float2(0.0, -2.0);
++        float3 d = prevTex.sample(ls, (p + o - t * v) / texSize).rgb - currTex.sample(ls, (p + o + (1.0 - t) * v) / texSize).rgb;
++        c += abs(d.r) + abs(d.g) + abs(d.b);
++    }
++    return c;
++}
++static float compDetail(texture2d<float> currTex, float2 texSize, float t, float2 p, float2 v)
++{
++    float2 q = p + (1.0 - t) * v;
++    float3 c = currTex.sample(ls, q / texSize).rgb;
++    float3 x = currTex.sample(ls, (q + float2(3.0, 0.0)) / texSize).rgb, y = currTex.sample(ls, (q + float2(0.0, 3.0)) / texSize).rgb;
++    float3 x2 = currTex.sample(ls, (q - float2(3.0, 0.0)) / texSize).rgb, y2 = currTex.sample(ls, (q - float2(0.0, 3.0)) / texSize).rgb;
++    float3 d = abs(2.0 * c - x - x2) + abs(2.0 * c - y - y2);
++    return d.r + d.g + d.b;
++}
++// program 3: the in-between picture. a.xy = frame size, a.zw = motion field size, b.x = t, b.y = zkeep, b.zw = udev
++fragment float4 mcComp(FV in [[stage_in]], constant P &u [[buffer(0)]], texture2d<float> prevTex [[texture(0)]],
++                       texture2d<float> currTex [[texture(1)]], texture2d<float> motTex [[texture(2)]])
++{
++    float2 texSize = u.a.xy, motSize = u.a.zw;
++    float t = u.b.x, zkeep = u.b.y;
++    float2 udev = u.b.zw;
++    float2 p = in.pos.xy;
++    float2 v = motTex.sample(ls, (p / 16.0) / motSize).rg * 255.0 - 128.0; // source pixels
++    // Field consistency: where neighbouring vectors disagree, block motion is unreliable; fade to the nearer real frame.
++    float2 mc = p / 16.0;
++    float dev = 0.0;
++    for (int k = 0; k < 4; k++)
++    {
++        float2 o = (k == 0) ? float2(1.5, 0.0) : (k == 1) ? float2(-1.5, 0.0) : (k == 2) ? float2(0.0, 1.5) : float2(0.0, -1.5);
++        float2 vn = motTex.sample(ls, (mc + o) / motSize).rg * 255.0 - 128.0;
++        dev = max(dev, length(vn - v));
++    }
++    float unsure = smoothstep(udev.x, udev.y, dev);
++    // Near-static rescue: thin structures over a moving background get the background's block vector.
++    if (dot(v, v) > 18.0)
++    {
++        float cf = compCost(prevTex, currTex, texSize, t, p, v);
++        float2 bs = float2(0.0);
++        float cs = 1e9;
++        for (int j = -1; j <= 1; j++)
++            for (int i = -1; i <= 1; i++)
++            {
++                float2 d = float2(float(i), float(j)) * 3.0;
++                float c = compCost(prevTex, currTex, texSize, t, p, d);
++                if (c < cs) { cs = c; bs = d; }
++            }
++        if (cs * 0.6 - zkeep < cf && compDetail(currTex, texSize, t, p, bs) >= 0.8 * compDetail(currTex, texSize, t, p, v))
++            v = bs;
++    }
++    float3 a = prevTex.sample(ls, (p - t * v) / texSize).rgb;
++    float3 b = currTex.sample(ls, (p + (1.0 - t) * v) / texSize).rgb;
++    float3 d = abs(a - b);
++    float m = max(d.r, max(d.g, d.b));
++    float w = mix(t, step(0.5, t), smoothstep(0.08, 0.25, m));
++    float3 c = mix(a, b, w);
++    if (unsure > 0.0)
++    {
++        float3 nf = (t < 0.5) ? prevTex.sample(ls, p / texSize).rgb : currTex.sample(ls, p / texSize).rgb;
++        c = mix(c, nf, unsure);
++    }
++    return float4(c, 1.0);
++}
++)";
++
++struct McState
++{
++    bool tried = false, ok = false;
++    id<MTLRenderPipelineState> pso[4] = {nil, nil, nil, nil};
++    id<MTLTexture> tex[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
++};
++McState g_mc;
++}
++
++// All main thread. 1 when the passes are available (needs the interface layer: ps2x_metal_ui_attach).
++extern "C" int ps2x_metal_mc_init(void)
++{
++    @autoreleasepool
++    {
++        UiOverlay *ui = g_ui;
++        if (!ui)
++            return 0;
++        if (g_mc.tried)
++            return g_mc.ok ? 1 : 0;
++        g_mc.tried = true;
++        NSError *err = nil;
++        id<MTLLibrary> lib = [ui->dev newLibraryWithSource:[NSString stringWithUTF8String:kMcShader] options:nil error:&err];
++        if (!lib)
++        {
++            std::fprintf(stderr, "[gs:metal:mc] shader: %s\n", err ? err.localizedDescription.UTF8String : "?");
++            return 0;
++        }
++        static NSString *const names[4] = {@"mcDown", @"mcMe", @"mcMed", @"mcComp"};
++        for (int k = 0; k < 4; ++k)
++        {
++            MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
++            pd.vertexFunction = [lib newFunctionWithName:@"mcV"];
++            pd.fragmentFunction = [lib newFunctionWithName:names[k]];
++            pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
++            g_mc.pso[k] = [ui->dev newRenderPipelineStateWithDescriptor:pd error:&err];
++            if (!g_mc.pso[k])
++            {
++                std::fprintf(stderr, "[gs:metal:mc] pipeline %s: %s\n", names[k].UTF8String, err ? err.localizedDescription.UTF8String : "?");
++                return 0;
++            }
++        }
++        g_mc.ok = true;
++        return 1;
++    }
++}
++
++// (Re)creates texture `slot` (0..7) with the given size.
++extern "C" int ps2x_metal_mc_texture(int slot, int width, int height)
++{
++    @autoreleasepool
++    {
++        UiOverlay *ui = g_ui;
++        if (!ui || slot < 0 || slot >= 8 || width <= 0 || height <= 0)
++            return 0;
++        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++                                                                                      width:static_cast<NSUInteger>(width)
++                                                                                     height:static_cast<NSUInteger>(height)
++                                                                                  mipmapped:NO];
++        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
++        td.storageMode = MTLStorageModePrivate;
++        g_mc.tex[slot] = [ui->dev newTextureWithDescriptor:td];
++        return g_mc.tex[slot] ? 1 : 0;
++    }
++}
++
++// Replaces the pixels of texture `slot` (width x height RGBA8, the texture's size), ordered behind earlier passes.
++extern "C" int ps2x_metal_mc_upload(int slot, const unsigned char *rgba, int width, int height)
++{
++    @autoreleasepool
++    {
++        UiOverlay *ui = g_ui;
++        if (!ui || slot < 0 || slot >= 8 || !rgba)
++            return 0;
++        id<MTLTexture> t = g_mc.tex[slot];
++        if (!t || static_cast<int>(t.width) != width || static_cast<int>(t.height) != height)
++            return 0;
++        const NSUInteger bytes = static_cast<NSUInteger>(width) * static_cast<NSUInteger>(height) * 4u;
++        id<MTLBuffer> staging = [ui->dev newBufferWithBytes:rgba length:bytes options:MTLResourceStorageModeShared];
++        if (!staging)
++            return 0;
++        id<MTLCommandBuffer> cb = [ui->queue commandBuffer];
++        id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
++        [b copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:static_cast<NSUInteger>(width) * 4u sourceBytesPerImage:bytes
++               sourceSize:MTLSizeMake(static_cast<NSUInteger>(width), static_cast<NSUInteger>(height), 1)
++                toTexture:t destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
++        [b endEncoding];
++        [cb commit];
++        return 1;
++    }
++}
++
++// Runs fragment program `program` (0 luminance, 1 motion estimation, 2 median, 3 in-between picture) over the
++// whole of texture `dst`, reading textures src[0..nsrc-1]. params: 16 floats (see the programs).
++extern "C" int ps2x_metal_mc_pass(int dst, int program, const int *src, int nsrc, const float *params)
++{
++    @autoreleasepool
++    {
++        UiOverlay *ui = g_ui;
++        if (!ui || !g_mc.ok || dst < 0 || dst >= 8 || program < 0 || program >= 4 || !g_mc.tex[dst] || nsrc < 0 || nsrc > 3)
++            return 0;
++        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++        rp.colorAttachments[0].texture = g_mc.tex[dst];
++        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
++        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++        id<MTLCommandBuffer> cb = [ui->queue commandBuffer];
++        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
++        [e setRenderPipelineState:g_mc.pso[program]];
++        [e setFragmentBytes:params length:16 * sizeof(float) atIndex:0];
++        for (int k = 0; k < nsrc; ++k)
++        {
++            if (src[k] < 0 || src[k] >= 8 || !g_mc.tex[src[k]])
++            {
++                [e endEncoding];
++                return 0;
++            }
++            [e setFragmentTexture:g_mc.tex[src[k]] atIndex:static_cast<NSUInteger>(k)];
++        }
++        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++        [e endEncoding];
++        [cb commit];
++        return 1;
++    }
++}
++
++// Draws a rectangle of texture `slot` into the game picture's layer (as ps2x_metal_window_draw_pixels).
++extern "C" int ps2x_metal_mc_show(int slot, const float src[4], const float dst[4], float winW, float winH)
++{
++    @autoreleasepool
++    {
++        UiOverlay *ui = g_ui;
++        if (!ui || slot < 0 || slot >= 8 || !g_mc.tex[slot])
++            return 0;
++        return uiDrawToGameLayer(ui, g_mc.tex[slot], src, dst, winW, winH);
++    }
++}
++
++// Reads texture `slot` back (its width x height x 4 bytes); waits for the passes before it. For dumps.
++extern "C" int ps2x_metal_mc_read(int slot, unsigned char *rgba)
++{
++    @autoreleasepool
++    {
++        UiOverlay *ui = g_ui;
++        if (!ui || slot < 0 || slot >= 8 || !g_mc.tex[slot] || !rgba)
++            return 0;
++        id<MTLTexture> t = g_mc.tex[slot];
++        const NSUInteger w = t.width, h = t.height;
++        id<MTLBuffer> rb = [ui->dev newBufferWithLength:w * h * 4u options:MTLResourceStorageModeShared];
++        id<MTLCommandBuffer> cb = [ui->queue commandBuffer];
++        id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
++        [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
++                  toBuffer:rb destinationOffset:0 destinationBytesPerRow:w * 4u destinationBytesPerImage:w * h * 4u];
++        [b endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        std::memcpy(rgba, rb.contents, w * h * 4u);
++        return 1;
++    }
++}
+diff --git a/ps2xRuntime/src/lib/ps2_debug_panel.cpp b/ps2xRuntime/src/lib/ps2_debug_panel.cpp
+index c9aa2c6a4a8e399c3ae67cc49601f49b6d61cd5b..f6f27ac7a76fe44b642bcc375ce6dcf9df3acb01 100644
+--- a/ps2xRuntime/src/lib/ps2_debug_panel.cpp
++++ b/ps2xRuntime/src/lib/ps2_debug_panel.cpp
+@@ -14,6 +14,7 @@
+ #include "imgui.h"
+ #include "rlImGui.h"
+ #include "raylib.h"
++#include "ps2_ui.h" // ps2xUiEnd(): OpenGL, or Metal over the Metal game window
+ #endif
+ 
+ #include <algorithm>
+@@ -29,6 +30,7 @@
+ #include <sstream>
+ #include <string>
+ #include <vector>
++extern "C" void ps2x_window_overlay(int visible); // ps2xRuntime: host UI was drawn this frame
+ 
+ namespace
+ {
+@@ -2303,7 +2305,10 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
+     }
+     ImGui::End();
+ 
+-    rlImGuiEnd();
++    ps2xUiEnd();
++    // Something was drawn through OpenGL: the window picture must come that way too (Metal window).
++    if (const ImDrawData *dd = ImGui::GetDrawData(); dd && dd->TotalVtxCount > 0)
++        ps2x_window_overlay(1);
+ #else
+     (void)runtime;
+ #endif
+diff --git a/ps2xRuntime/include/ps2_ui.h b/ps2xRuntime/include/ps2_ui.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..909151b51ee0d07d07a8dec3d8a74b175416b2ec
+--- /dev/null
++++ b/ps2xRuntime/include/ps2_ui.h
+@@ -0,0 +1,153 @@
++#ifndef PS2_UI_H
++#define PS2_UI_H
++
++// Where the host user interface (Dear ImGui through rlImGui) is drawn.
++//
++// raylib owns the window, the input and an OpenGL context, and rlImGui draws through OpenGL. With the
++// Metal game window (macOS, see gs_metal_device.mm) nothing on screen is drawn by OpenGL: the interface
++// goes into a transparent Metal layer above the game picture. ps2xUiEnd() ends the frame that
++// rlImGuiBegin() started and draws it whichever way applies; use it in place of rlImGuiEnd().
++//
++// The Metal side knows nothing about Dear ImGui: it takes lists of indexed triangles whose vertices have
++// Dear ImGui's layout (position, texture coordinate, colour: 20 bytes), 16-bit indices, a clip rectangle
++// and a texture per command.
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++struct Ps2xUiCmd
++{
++    uint32_t elemCount, idxOffset, vtxOffset;
++    float clipX0, clipY0, clipX1, clipY1; // in the same units as the vertex positions
++    uint64_t texture;                     // from ps2x_metal_ui_texture
++};
++struct Ps2xUiList
++{
++    const void *vtx; // 20 bytes each: float x, y, u, v; uint8 r, g, b, a
++    uint32_t vtxCount;
++    const uint16_t *idx;
++    uint32_t idxCount;
++    const struct Ps2xUiCmd *cmds;
++    uint32_t cmdCount;
++};
++struct Ps2xUiFrame
++{
++    float x, y, w, h; // the rectangle of vertex positions that fills the window
++    const struct Ps2xUiList *lists;
++    uint32_t listCount;
++};
++// Main thread, once the window exists (nsWindow: its NSWindow). Puts the interface's Metal layer over the window;
++// opaque: the layer is all there is to see (no game picture below). Returns 1 when the interface is on Metal from now on.
++int ps2x_metal_ui_attach(void *nsWindow, int opaque);
++// 1 when the interface is drawn by Metal in this process (decided when the window is created).
++int ps2x_metal_ui_ready(void);
++// Screenshots of the interface: ask before the frame is drawn, fetch after (RGBA8, the layer's pixel size).
++void ps2x_metal_ui_capture_next(void);
++int ps2x_metal_ui_captured(const unsigned char **rgba, int *width, int *height);
++// Creates (handle 0) or replaces a texture from width x height RGBA8 pixels; returns its handle.
++uint64_t ps2x_metal_ui_texture(uint64_t handle, const unsigned char *rgba, int width, int height);
++void ps2x_metal_ui_texture_free(uint64_t handle);
++// Main thread: draws one frame of the interface and shows it. Returns 1 when something was drawn.
++int ps2x_metal_ui_draw(const struct Ps2xUiFrame *frame);
++#ifdef __cplusplus
++}
++#endif
++
++#ifdef __cplusplus
++// True when the interface of this process is drawn by Metal.
++static inline bool ps2xUiOnMetal()
++{
++#if defined(__APPLE__)
++    return ps2x_metal_ui_ready() != 0;
++#else
++    return false;
++#endif
++}
++#endif
++
++#if defined(__cplusplus) && defined(IMGUI_VERSION)
++#include <vector>
++
++static inline void ps2xUiTextureUpdate(ImTextureData *tex)
++{
++    if (tex->Status == ImTextureStatus_WantCreate || tex->Status == ImTextureStatus_WantUpdates)
++    {
++        const unsigned char *px = static_cast<const unsigned char *>(tex->GetPixels());
++        std::vector<unsigned char> rgba;
++        if (tex->Format == ImTextureFormat_Alpha8)
++        {
++            rgba.resize(static_cast<size_t>(tex->Width) * static_cast<size_t>(tex->Height) * 4u);
++            for (size_t i = 0, n = static_cast<size_t>(tex->Width) * static_cast<size_t>(tex->Height); i < n; ++i)
++            {
++                rgba[i * 4u] = rgba[i * 4u + 1u] = rgba[i * 4u + 2u] = 255u;
++                rgba[i * 4u + 3u] = px[i];
++            }
++            px = rgba.data();
++        }
++        const uint64_t old = tex->Status == ImTextureStatus_WantCreate ? 0u : static_cast<uint64_t>(tex->GetTexID());
++        tex->SetTexID(static_cast<ImTextureID>(ps2x_metal_ui_texture(old, px, tex->Width, tex->Height)));
++        tex->Status = ImTextureStatus_OK;
++    }
++    else if (tex->Status == ImTextureStatus_WantDestroy && tex->UnusedFrames > 0)
++    {
++        ps2x_metal_ui_texture_free(static_cast<uint64_t>(tex->GetTexID()));
++        tex->SetTexID(ImTextureID_Invalid);
++        tex->Status = ImTextureStatus_Destroyed;
++    }
++}
++
++// Draws Dear ImGui draw data (after ImGui::Render()) through Metal. The textures of the context then belong
++// to this path: do not mix it with rlImGui's OpenGL drawing in the same context.
++static inline void ps2xUiDrawMetal(ImDrawData *dd)
++{
++    static_assert(sizeof(ImDrawVert) == 20 && sizeof(ImDrawIdx) == 2, "Ps2xUiList expects Dear ImGui's default vertex and index layout");
++    if (!dd)
++        return;
++    if (dd->Textures)
++        for (ImTextureData *tex : *dd->Textures)
++            if (tex->Status != ImTextureStatus_OK)
++                ps2xUiTextureUpdate(tex);
++    static std::vector<Ps2xUiList> lists;
++    static std::vector<Ps2xUiCmd> cmds;
++    lists.clear();
++    cmds.clear();
++    size_t total = 0;
++    for (const ImDrawList *l : dd->CmdLists)
++        total += static_cast<size_t>(l->CmdBuffer.Size);
++    cmds.reserve(total); // the lists point into it: no reallocation below
++    for (const ImDrawList *l : dd->CmdLists)
++    {
++        const size_t first = cmds.size();
++        for (const ImDrawCmd &c : l->CmdBuffer)
++        {
++            if (c.UserCallback != nullptr || c.ElemCount == 0)
++                continue;
++            cmds.push_back(Ps2xUiCmd{c.ElemCount, c.IdxOffset, c.VtxOffset, c.ClipRect.x, c.ClipRect.y, c.ClipRect.z, c.ClipRect.w,
++                                     static_cast<uint64_t>(c.GetTexID())});
++        }
++        if (cmds.size() != first)
++            lists.push_back(Ps2xUiList{l->VtxBuffer.Data, static_cast<uint32_t>(l->VtxBuffer.Size), l->IdxBuffer.Data,
++                                       static_cast<uint32_t>(l->IdxBuffer.Size), cmds.data() + first, static_cast<uint32_t>(cmds.size() - first)});
++    }
++    const Ps2xUiFrame frame{dd->DisplayPos.x, dd->DisplayPos.y, dd->DisplaySize.x, dd->DisplaySize.y, lists.data(), static_cast<uint32_t>(lists.size())};
++    ps2x_metal_ui_draw(&frame);
++}
++
++// In place of rlImGuiEnd().
++static inline void ps2xUiEnd()
++{
++#if defined(__APPLE__)
++    if (ps2x_metal_ui_ready())
++    {
++        ImGui::Render();
++        ps2xUiDrawMetal(ImGui::GetDrawData());
++        return;
++    }
++#endif
++    rlImGuiEnd();
++}
++#endif
++
++#endif

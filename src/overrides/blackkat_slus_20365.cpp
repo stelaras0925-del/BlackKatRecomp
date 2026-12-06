@@ -34,6 +34,14 @@
 #include <string>
 #include <vector>
 #include "runtime/ee_scheduler.h"
+#include "../debug_menu.h" // bkdebug::frameRate()
+
+extern "C" void ps2x_set_readback_lag(int on);       // ps2xRuntime: GS readbacks one frame late, no wait
+extern "C" void ps2x_set_vu1_max_jobs(unsigned jobs); // ps2xRuntime: VU1 jobs the game may queue ahead (0 = default)
+extern "C" void ps2x_set_ee_overclock(unsigned percent); // ps2xRuntime: emulated EE speed, percent of a PS2
+extern "C" void ps2x_set_vblank_hz(unsigned hz);         // ps2xRuntime: emulated vertical blanks per second (0 = the console's 60)
+extern "C" void ps2x_set_present_fps(int fps);           // ps2xRuntime: window presents per second (0 = display rate, -1 = start-up value)
+extern "C" void ps2x_set_gs_rtt(int mode);            // ps2xRuntime GPU renderer: sample render targets directly (-1 = its own rule)
 extern "C" void ps2x_spu2_upload(uint32_t spuByteAddr, const uint8_t *src, uint32_t bytes);
 void ps2xTexRepAdd(uint64_t origHash, const void *data, uint32_t size, const char *name); // gs_texrep.inl
 bool ps2xPadLooksXbox();                                                                   // ps2_pad.cpp
@@ -708,6 +716,7 @@ namespace
     // previous one (absolute schedule, rebased after a stall of > 8 vsyncs or a new player) by
     // blocking the EE thread in the scheduler's vsync wait and re-entering 0x1E1B00 afterwards.
     PS2Runtime::RecompiledFunction g_origFmvDecodeFrame = nullptr;
+    static void fmvHold(uint8_t *rdram, int ms); // frame rate: suspended while a movie plays (defined with the frame-rate code)
     bool fmvPaceOn()
     {
         static const bool on = []() {
@@ -723,6 +732,7 @@ namespace
 
     void blackkatFmvDecodePaced(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        fmvHold(rdram, 500);
         const uint32_t player = getRegU32(ctx, 4);
         const uint64_t now = runtime->eeScheduler().currentVSyncTick();
         if (!g_fmvPaceValid || player != g_fmvPacePlayer || now > g_fmvPaceSlot + 8u || now + 64u < g_fmvPaceSlot)
@@ -943,6 +953,7 @@ namespace
             std::cerr << "[blackkat] FMV start \"" << name << "\" idx=" << static_cast<int32_t>(getRegU32(ctx, 6)) << " (ra=0x" << std::hex << getRegU32(ctx, 31)
                       << std::dec << ")" << std::endl;
         }
+        fmvHold(rdram, 2000);
         g_origFmvStart(rdram, ctx, runtime);
     }
 
@@ -1386,6 +1397,143 @@ namespace
         }();
         return m;
     }
+    // ---- Frame rate: the game's timing variables and the frame limiter ----------------------
+    // The game counts time in vertical blanks (1/60 s): 0x330D88 holds how many go by per game frame, as an
+    // integer. Timers subtract it, per-blank speeds are multiplied by it, durations are written as
+    // "0x330D68 (blanks per second) * seconds". FUN_00188e38 is the game's own 60 frames per second set
+    // (1 blank per frame, 60, 60.0, 1.0, 1/60); FUN_001012d0 then selects 30 (2 blanks per frame, 30, 30.0,
+    // 2.0, 1/30). Next to the integer there are float values for code that takes any step.
+    constexpr uint32_t kTmRefreshHz = 0x00330D68u;    // s32   vertical blanks per second (60)
+    constexpr uint32_t kTmFps = 0x00330D6Cu;          // s32   game frames per second
+    constexpr uint32_t kTmFpsF = 0x00330D70u;         // float the same
+    constexpr uint32_t kVsyncsPerFrame = 0x00330D88u; // s32   vertical blanks per game frame
+    constexpr uint32_t kTmTicks = 0x00330D94u;        // float the same as a float
+    constexpr uint32_t kTmTicksScaled = 0x00330D98u;  // float kTmTicks * time scale
+    constexpr uint32_t kTmScale = 0x00723220u;        // float time scale (1.0; FUN_00188fe8 changes it)
+    constexpr uint32_t kTmFpsScaled = 0x007233B4u;    // float frames per second / time scale
+    constexpr uint32_t kFrameTime = 0x00723308u;      // float seconds per game frame * time scale
+    constexpr uint32_t kTmBlankTime = 0x0072339Cu;    // float seconds per vertical blank * time scale
+    constexpr uint32_t kTmBlankCount = 0x00330D58u;   // s64   vertical blanks so far * 100 (interrupt handler 0x1019D0)
+
+    template <typename T> static T tmRead(uint8_t *rdram, uint32_t addr)
+    {
+        T v{};
+        if (const uint8_t *p = getMemPtr(rdram, addr))
+            std::memcpy(&v, p, sizeof(T));
+        return v;
+    }
+    template <typename T> static void tmWrite(uint8_t *rdram, uint32_t addr, T v)
+    {
+        if (uint8_t *p = getMemPtr(rdram, addr))
+            std::memcpy(p, &v, sizeof(T));
+    }
+    // One consistent set for a game frame that lasts `blanks` sixtieths of a second (any value), of which
+    // `whole` are counted in this frame by the integer users. (2.0, 2) is what the game selects itself;
+    // (1.0, 1) is its own 60 frames per second set.
+    // fpsInt > 0: the integer frames per second to write instead of the measured one. Camera code counts
+    // frames against (int)(0x330D6C / 4), once with an equality test (0x106F3C in FUN_001062F8), so that
+    // integer must not change from frame to frame while a frame rate is selected.
+    static void fpsWriteTiming(uint8_t *rdram, float blanks, int32_t whole, int32_t fpsInt = 0)
+    {
+        const float fps = 60.0f / blanks;
+        tmWrite<int32_t>(rdram, kTmRefreshHz, 60);
+        tmWrite<int32_t>(rdram, kTmFps, fpsInt > 0 ? fpsInt : std::max(1, static_cast<int32_t>(fps + 0.5f)));
+        tmWrite<float>(rdram, kTmFpsF, fps);
+        tmWrite<int32_t>(rdram, kVsyncsPerFrame, whole);
+        tmWrite<float>(rdram, kTmTicks, blanks);
+        const float scale = tmRead<float>(rdram, kTmScale);
+        if (scale > 0.0f)
+        {
+            tmWrite<float>(rdram, kTmTicksScaled, blanks * scale);
+            tmWrite<float>(rdram, kTmFpsScaled, fps / scale);
+            tmWrite<float>(rdram, kFrameTime, scale / fps);
+            tmWrite<float>(rdram, kTmBlankTime, scale / 60.0f);
+        }
+    }
+    // Set by the frame-rate hook (scePadRead, further down), used by the vsync poll. Game thread only.
+    int32_t g_fpsTickHz = 0;     // emulated vertical blanks per second while a frame rate is selected; 0 = the game's own 30
+    int32_t g_fpsLimit = 1;      // emulated blanks the frame limiter waits for (tick rate / target rate); 1 = no limit
+    int32_t g_fpsFrameStart = 0; // emulated blank count when the running game frame started
+    float g_fpsBlanks = 2.0f;    // sixtieths of a second the frame before took: the step of the running frame
+    float g_fpsCarry = 0.0f;     // part of a sixtieth not yet counted by the integer users
+    int g_fpsApplied = -1000;    // rate the hook applied last (30 = the game's own, 0 = unlimited)
+    int32_t g_fpsTarget = 0;     // selected rate (0 = unlimited), set before the first frame of that rate
+    int32_t g_fpsIntHeld = 0;    // integer frames per second written to 0x330D6C while a rate is selected
+    float g_fpsAvgBlanks = 0.0f; // Unlimited: average frame length in sixtieths of a second
+    uint32_t g_fpsAvgFrames = 0; // Unlimited: frames since 0x330D6C was last changed
+    double g_fpsClockCarry = 0.0; // game clock (0x330D60): hundredths of a blank not yet added
+    uint64_t g_fpsStatFrames = 0, g_fpsStatBlanks = 0, g_fpsStatLate = 0;
+    // A game frame starts (the vsync poll returned non-zero). Its step is the time the frame before it took,
+    // so game time follows real time whatever the frame rate turns out to be. The integer blank count gets
+    // the whole sixtieths that have gone by: 1 every frame at 60, 0 and 1 in turn at 120, so timers and
+    // per-blank code keep real time and move in 1/60 s steps. The step never exceeds 1/30 s (the game's own);
+    // below 30 frames per second the game slows down as it always did.
+    static void fpsFrameStarts(uint8_t *rdram, int32_t blankNow)
+    {
+        int32_t k = blankNow - g_fpsFrameStart;
+        g_fpsFrameStart = blankNow;
+        k = std::min(std::max(k, 1), std::max(g_fpsLimit, g_fpsTickHz / 30));
+        ++g_fpsStatFrames;
+        g_fpsStatBlanks += static_cast<uint64_t>(k);
+        if (k > g_fpsLimit)
+            ++g_fpsStatLate;
+        g_fpsBlanks = 60.0f * static_cast<float>(k) / static_cast<float>(g_fpsTickHz);
+        g_fpsCarry += g_fpsBlanks;
+        const float whole = std::floor(g_fpsCarry);
+        g_fpsCarry -= whole;
+        // The integer frames per second: the selected rate. Unlimited: an average, changed at most every
+        // two seconds and only when it moved by more than a tenth.
+        if (g_fpsTarget > 0)
+            g_fpsIntHeld = g_fpsTarget;
+        else
+        {
+            g_fpsAvgBlanks = g_fpsAvgBlanks > 0.0f ? g_fpsAvgBlanks + (g_fpsBlanks - g_fpsAvgBlanks) * 0.05f : g_fpsBlanks;
+            const int32_t avg = std::max(30, static_cast<int32_t>(60.0f / g_fpsAvgBlanks + 0.5f));
+            ++g_fpsAvgFrames;
+            if (g_fpsIntHeld <= 0 ||
+                (g_fpsAvgFrames >= 2u * static_cast<uint32_t>(g_fpsIntHeld) && std::abs(avg - g_fpsIntHeld) * 10 > g_fpsIntHeld))
+            {
+                g_fpsIntHeld = avg;
+                g_fpsAvgFrames = 0;
+            }
+        }
+        fpsWriteTiming(rdram, g_fpsBlanks, static_cast<int32_t>(whole), g_fpsIntHeld);
+    }
+    // Back to the game's own 30 frames per second (frame rate switched off, or a movie starts: the movie
+    // player counts vertical blanks itself).
+    static void fpsRestoreOriginal(uint8_t *rdram)
+    {
+        if (g_fpsTickHz == 0)
+            return;
+        g_fpsTickHz = 0;
+        g_fpsLimit = 1;
+        g_fpsBlanks = 2.0f;
+        g_fpsCarry = 0.0f;
+        g_fpsClockCarry = 0.0;
+        g_fpsIntHeld = 0;
+        g_fpsAvgBlanks = 0.0f;
+        g_fpsAvgFrames = 0;
+        ps2x_set_vblank_hz(0u);
+        fpsWriteTiming(rdram, 2.0f, 2);
+    }
+    // Movies: the player paces itself on vertical blanks at 60 per second, so a selected frame rate is
+    // suspended from the movie's start until half a second after its last decoded picture.
+    std::chrono::steady_clock::time_point g_fmvHoldUntil{};
+    static bool fmvPlaying()
+    {
+        return std::chrono::steady_clock::now() < g_fmvHoldUntil;
+    }
+    static void fmvHold(uint8_t *rdram, int ms)
+    {
+        g_fmvHoldUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        if (g_fpsTickHz != 0)
+        {
+            fpsRestoreOriginal(rdram);
+            g_fpsApplied = 30;
+            std::fprintf(stderr, "[fps] movie: back to 30 until it ends\n");
+        }
+    }
+
     static int32_t vsReadS32(uint8_t *rdram, uint32_t addr)
     {
         int32_t v = 0;
@@ -1407,7 +1555,7 @@ namespace
     }
     // Matches FUN_00188F60: ticks = 2AD910(*(s64*)0x330D58, 100) low 32,
     // periods = (ticks - last) / vsyncs_per_frame, last keeps the remainder.
-    static int32_t vsPollFast(uint8_t *rdram, int32_t *outPeriods)
+    static int32_t vsPollFast(uint8_t *rdram, int32_t *outPeriods, int32_t blanksPerFrame = 0)
     {
         int32_t curStored = vsReadS32(rdram, 0x00330D90u);
         int32_t last = vsReadS32(rdram, 0x00330D8Cu);
@@ -1419,7 +1567,7 @@ namespace
         const int64_t time = vsReadS64(rdram, 0x00330D58u);
         const int32_t ticks32 = static_cast<int32_t>(time / 100);
         last = vsReadS32(rdram, 0x00330D8Cu);
-        const int32_t vpf = vsReadS32(rdram, 0x00330D88u);
+        const int32_t vpf = blanksPerFrame > 0 ? blanksPerFrame : vsReadS32(rdram, 0x00330D88u);
         vsWriteS32(rdram, 0x00330D90u, ticks32);
         if (vpf == 0)
             return -1; // original hits break 0,7; fall back
@@ -1430,6 +1578,22 @@ namespace
     }
     void blackkatVsyncPoll(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        // A frame rate is selected: the limiter waits g_fpsLimit emulated blanks whatever 0x330D88 says (that
+        // word then holds the sixtieths of a second to count in this frame), and the game is told one frame
+        // went by, never two: a longer frame is already in the next step.
+        if (g_fpsTickHz != 0 && (ctx->pc == 0u || ctx->pc == 0x00188F60u))
+        {
+            int32_t periods = 0;
+            (void)vsPollFast(rdram, &periods, g_fpsLimit);
+            if (periods > 0)
+            {
+                fpsFrameStarts(rdram, vsReadS32(rdram, 0x00330D90u));
+                periods = 1;
+            }
+            SET_GPR_S32(ctx, 2, periods);
+            ctx->pc = getRegU32(ctx, 31);
+            return;
+        }
         const VsYieldMode mode = vsYieldMode();
         // Mid-function resume (0x188F9C, after jal 2AD910) must run the original:
         // $ra is the jal return, the real ra is on the stack.
@@ -1620,18 +1784,40 @@ namespace
         }
     }
 
-    // ---- 60 fps (BLACKKAT_60FPS=1, experimental) ----------------------------------------
-    // 0x00330D88 (word): vsyncs per game frame (2 in game, 1 = 60 fps); 0x00723308 (float):
-    // frame time used by the game logic (1/30 -> 1/60). Same variables as the public PCSX2
-    // "60 FPS" pnach for SLUS-20365 (PeterDelta, BETA). Re-applied from scePadRead (once per
-    // game frame) because the game re-initialises them.
-    constexpr uint32_t kVsyncsPerFrame = 0x00330D88u, kFrameTime = 0x00723308u;
+    // ---- Frame rate (F1 menu "Frame rate", BLACKKAT_FPS=<n>|unlimited, BLACKKAT_60FPS=1) -----
+    // The hook is always installed on scePadRead (once per game frame) and follows bkdebug::frameRate(), so
+    // the rate can be switched while playing. Without the debug menu the environment alone decides.
+    //
+    // 30 is the game untouched. Any other rate raises the emulated vertical-blank rate to a multiple of the
+    // target (about 1000 per second: ps2x_set_vblank_hz) so frames can be timed in steps of a millisecond,
+    // lets the game's frame limiter (vsync poll 0x188F60, above) wait that many blanks per frame, and writes
+    // the game's timing variables at every frame start from the time the frame before it took
+    // (fpsFrameStarts). "Unlimited" is the same with a limit of one blank. The public PCSX2 "60 FPS" pnach for SLUS-20365 (PeterDelta, BETA) writes two of these
+    // variables (0x330D88 = 1, 0x723308 = 1/60); the others (0x330D6C/70/94/98, 0x7233B4) then stay at
+    // their 30 frames per second values.
     PS2Runtime::RecompiledFunction g_origPadRead60 = nullptr;
-    uint32_t g_fpsVsyncs = 1u;
-    float g_fpsFrameTime = 1.0f / 60.0f;
     bool g_fpsCountOnly = false; // BLACKKAT_60FPS=count: only measure game frames/s (scePadRead calls)
+    bool g_fpsEnvSet = false;    // BLACKKAT_FPS / BLACKKAT_60FPS given: print the scePadRead rate every 5 s
+    int g_fpsEnvRate = 30;       // their value (0 = unlimited), used when the debug menu is not there to decide
+    bool g_fpsCoarse = false;    // BLACKKAT_FPS_COARSE=1 (test): one vertical blank per frame at the target rate
+
+    struct FpsPlan { int32_t tickHz, limit; };
+    static FpsPlan fpsPlan(int rate)
+    {
+        if (rate == 30)
+            return {0, 1};
+        if (rate <= 0)
+            return {960, 1};
+        rate = std::min(std::max(rate, 31), 500);
+        if (g_fpsCoarse)
+            return {rate, 1};
+        const int32_t m = std::min(16, std::max(1, 1000 / rate));
+        return {rate * m, m};
+    }
+
     void blackkat60Fps(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (g_fpsEnvSet)
         {
             static auto s_t0 = std::chrono::steady_clock::now();
             static uint32_t s_calls = 0;
@@ -1640,7 +1826,19 @@ namespace
             const double el = std::chrono::duration<double>(now - s_t0).count();
             if (el >= 5.0)
             {
-                std::fprintf(stderr, "[60fps] game frames/s %.2f (scePadRead calls)\n", s_calls / el);
+                // 0x330D60: the game's clock, hundredths of a vertical blank (6000 per second in real time).
+                static int64_t s_clock = 0;
+                const int64_t clock = tmRead<int64_t>(rdram, 0x00330D60u);
+                std::fprintf(stderr, "[fps] scePadRead calls/s %.2f, game clock %.2f blanks/s (60 = real time)", s_calls / el,
+                             static_cast<double>(clock - s_clock) / 100.0 / el);
+                s_clock = clock;
+                if (g_fpsTickHz != 0 && g_fpsStatFrames != 0u)
+                    std::fprintf(stderr, "; limiter: %llu frames, %.2f blanks each at %d/s (target %d), %llu over target",
+                                 static_cast<unsigned long long>(g_fpsStatFrames),
+                                 static_cast<double>(g_fpsStatBlanks) / static_cast<double>(g_fpsStatFrames), g_fpsTickHz, g_fpsLimit,
+                                 static_cast<unsigned long long>(g_fpsStatLate));
+                std::fprintf(stderr, "\n");
+                g_fpsStatFrames = g_fpsStatBlanks = g_fpsStatLate = 0u;
                 s_calls = 0;
                 s_t0 = now;
             }
@@ -1650,37 +1848,276 @@ namespace
             g_origPadRead60(rdram, ctx, runtime);
             return;
         }
-        static uint32_t s_lastV = 0xFFFFFFFFu;
-        static uint32_t s_lastT = 0xFFFFFFFFu;
-        if (uint8_t *pv = getMemPtr(rdram, kVsyncsPerFrame))
+        const bkdebug::FrameRate fr = bkdebug::frameRate();
+        int rate = bkdebug::enabled() ? fr.rate : g_fpsEnvRate;
+        if (fmvPlaying())
+            rate = 30;
+        const bool on = rate != 30;
+        // Switch on only from the game's own state (2 blanks per frame, a time scale set): during start-up the
+        // game is still writing these variables itself.
+        const bool ready = !on || g_fpsTickHz != 0 ||
+                           (tmRead<int32_t>(rdram, kVsyncsPerFrame) == 2 && tmRead<float>(rdram, kTmScale) > 0.0f);
+        if (rate != g_fpsApplied && ready)
         {
-            uint32_t v = 0;
-            std::memcpy(&v, pv, 4);
-            if (v != s_lastV)
+            const FpsPlan plan = fpsPlan(rate);
+            // Above 30 the game thread cannot stop for the whole render pipeline once per frame: the
+            // water-reflection readbacks lag one frame (PS2X_VIF1_READBACK_LAG=0 keeps them exact).
+            ps2x_set_readback_lag(on ? 1 : 0);
+            // The renderer samples its own targets directly instead of reading them back and decoding them as
+            // textures: about a quarter less work for the renderer thread (PS2X_GS_SCALE_RTT=0 keeps the exact path).
+            ps2x_set_gs_rtt(on ? 1 : -1);
+            // The window: 60 presents per second up to 60, the display's own rate above.
+            ps2x_set_present_fps((rate == 30 || rate == 60) ? -1 : 0);
+            if (!on)
+                fpsRestoreOriginal(rdram);
+            else
             {
-                std::fprintf(stderr, "[60fps] vsyncs/frame %u -> %u\n", v, g_fpsVsyncs);
-                s_lastV = g_fpsVsyncs;
+                ps2x_set_vblank_hz(static_cast<unsigned>(plan.tickHz));
+                g_fpsTickHz = plan.tickHz;
+                g_fpsLimit = plan.limit;
+                g_fpsCarry = 0.0f;
+                g_fpsClockCarry = 0.0;
+                g_fpsTarget = rate > 0 ? rate : 0;
+                g_fpsIntHeld = 0;
+                g_fpsAvgBlanks = 0.0f;
+                g_fpsAvgFrames = 0;
+                g_fpsFrameStart = static_cast<int32_t>(tmRead<int64_t>(rdram, kTmBlankCount) / 100) - plan.limit;
+                fpsFrameStarts(rdram, g_fpsFrameStart + plan.limit);
             }
-            if (v == 2u)
-                std::memcpy(pv, &g_fpsVsyncs, 4);
+            if (g_fpsApplied != -1000 || on)
+            {
+                if (!on)
+                    std::fprintf(stderr, "[fps] 30 frames per second: the game's own timing (60 vertical blanks/s, 2 per frame)\n");
+                else if (rate <= 0)
+                    std::fprintf(stderr, "[fps] unlimited: %d vertical blanks/s, a frame as soon as the last one is done\n", plan.tickHz);
+                else
+                    std::fprintf(stderr, "[fps] %d frames per second: %d vertical blanks/s, %d per frame\n", rate, plan.tickHz, plan.limit);
+            }
+            g_fpsApplied = rate;
         }
-        if (uint8_t *pt = getMemPtr(rdram, kFrameTime))
+        // Emulated CPU speed: the menu's choice, or automatic. The game's code needs most of a 60 Hz blank of
+        // emulated time per frame at 100%, so automatic gives it 200% at 60 (measured: no late frames left)
+        // and the same headroom at higher rates, up to the 1000% limit.
+        static int s_cpu = -1, s_queue = -1;
+        const int target = rate <= 0 ? 300 : rate;
+        const int cpuAuto = on ? std::min(1000, std::max(200, target * 200 / 60)) : 100;
+        const int cpuWanted = (bkdebug::enabled() && fr.cpuPercent > 0) ? fr.cpuPercent : cpuAuto;
+        if (cpuWanted != s_cpu)
         {
-            uint32_t bits = 0;
-            std::memcpy(&bits, pt, 4);
-            float t = 0.0f;
-            std::memcpy(&t, &bits, 4);
-            uint32_t want = 0;
-            std::memcpy(&want, &g_fpsFrameTime, 4);
-            if (bits != s_lastT && bits != want)
-            {
-                std::fprintf(stderr, "[60fps] frame time %g (0x%08x) -> %g\n", t, bits, g_fpsFrameTime);
-                s_lastT = bits;
-            }
-            if (t > 0.03f && t < 0.04f)
-                std::memcpy(pt, &g_fpsFrameTime, 4);
+            ps2x_set_ee_overclock(static_cast<unsigned>(cpuWanted));
+            if (s_cpu >= 0 || cpuWanted != 100)
+                std::fprintf(stderr, "[blackkat] emulated CPU speed %d%%\n", cpuWanted);
+            s_cpu = cpuWanted;
+        }
+        const int queue = (on && fr.queueAhead) ? 16 : 0;
+        if (queue != s_queue)
+        {
+            ps2x_set_vu1_max_jobs(static_cast<unsigned>(queue));
+            s_queue = queue;
         }
         g_origPadRead60(rdram, ctx, runtime);
+    }
+
+    // Code that needs more than the integer blank count while a frame rate is selected. Each wrapper runs
+    // the game's function with 0x330D88 = 1 and puts the frame's real length where the function takes it.
+    struct FpsBlankGuard
+    {
+        uint8_t *rd;
+        int32_t blanks, hz;
+        FpsBlankGuard(uint8_t *r, int32_t b, int32_t h) : rd(r), blanks(tmRead<int32_t>(r, kVsyncsPerFrame)), hz(tmRead<int32_t>(r, kTmRefreshHz))
+        {
+            tmWrite<int32_t>(rd, kVsyncsPerFrame, b);
+            tmWrite<int32_t>(rd, kTmRefreshHz, h);
+        }
+        ~FpsBlankGuard()
+        {
+            tmWrite<int32_t>(rd, kVsyncsPerFrame, blanks);
+            tmWrite<int32_t>(rd, kTmRefreshHz, hz);
+        }
+    };
+    static bool fpsWrapActive(const R5900Context *ctx, uint32_t entry)
+    {
+        return g_fpsTickHz != 0 && (ctx->pc == 0u || ctx->pc == entry);
+    }
+    // FUN_0020d758 (once per game frame) advances an integer timer by (int)(blanks as float * scale): 2 per
+    // frame at 30, nothing at all once a frame is shorter than 1/60 s. Hand it the whole blanks of this frame.
+    constexpr uint32_t kTickTimer = 0x0020D758u;
+    PS2Runtime::RecompiledFunction g_origTickTimer = nullptr;
+    void blackkatTickTimer(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const float scale = tmRead<float>(rdram, kTmScale);
+        if (!fpsWrapActive(ctx, kTickTimer) || !(scale > 0.0f))
+        {
+            g_origTickTimer(rdram, ctx, runtime);
+            return;
+        }
+        const float ticks = tmRead<float>(rdram, kTmTicks);
+        tmWrite<float>(rdram, kTmTicks, (static_cast<float>(tmRead<int32_t>(rdram, kVsyncsPerFrame)) + 0.25f) / scale);
+        // The same function fades a level out (0x20DA48): while obj+0x19044 is 1 it subtracts a fixed 1/30
+        // from obj+0x19048 every frame and sets the volume from it, so the fade would end 2x sooner at 60 and
+        // 4x at 120. Add back 1/30 minus this frame's real length first; the game's subtraction then leaves
+        // the value one real frame lower, and its end test and volume see that value.
+        const uint32_t obj = getRegU32(ctx, 4);
+        const uint32_t fadeOn = obj + 0x19044u, fadeVal = obj + 0x19048u;
+        constexpr float kThirtieth = 1.0f / 30.0f;
+        bool fadeAdj = false;
+        float fadeOld = 0.0f, fadeSet = 0.0f;
+        if (obj != 0u && tmRead<int32_t>(rdram, obj + 8u) != 1 && tmRead<int32_t>(rdram, fadeOn) == 1)
+        {
+            fadeOld = tmRead<float>(rdram, fadeVal);
+            fadeSet = fadeOld + kThirtieth - g_fpsBlanks / 60.0f;
+            tmWrite<float>(rdram, fadeVal, fadeSet);
+            fadeAdj = true;
+        }
+        g_origTickTimer(rdram, ctx, runtime);
+        // Not subtracted this frame (the function took another path): put the value back.
+        if (fadeAdj && tmRead<float>(rdram, fadeVal) == fadeSet)
+            tmWrite<float>(rdram, fadeVal, fadeOld);
+        tmWrite<float>(rdram, kTmTicks, ticks);
+    }
+    // Camera. FUN_00103b78 / FUN_00103d48 (stick: zoom and turn) take a per-blank amount in $f12 and multiply
+    // it by the blank count; FUN_00108860 (follow) moves the camera towards its target by rate (camera+0x124)
+    // * blank count; FUN_001053d8 / FUN_00105920 (transitions) only turn seconds into frames with
+    // 0x330D68 / 0x330D88. With the integer count the camera would move in 1/60 s steps under a ship that
+    // moves every frame.
+    constexpr uint32_t kCamStickA = 0x00103B78u, kCamStickB = 0x00103D48u, kCamFollow = 0x00108860u;
+    constexpr uint32_t kCamMoveA = 0x001053D8u, kCamMoveB = 0x00105920u;
+    PS2Runtime::RecompiledFunction g_origCamStickA = nullptr, g_origCamStickB = nullptr, g_origCamFollow = nullptr;
+    PS2Runtime::RecompiledFunction g_origCamMoveA = nullptr, g_origCamMoveB = nullptr;
+    static void fpsCamStick(PS2Runtime::RecompiledFunction orig, uint32_t entry, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (!fpsWrapActive(ctx, entry))
+        {
+            orig(rdram, ctx, runtime);
+            return;
+        }
+        ctx->f[12] *= g_fpsBlanks;
+        FpsBlankGuard guard(rdram, 1, 60);
+        orig(rdram, ctx, runtime);
+    }
+    void blackkatCamStickA(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) { fpsCamStick(g_origCamStickA, kCamStickA, rdram, ctx, runtime); }
+    void blackkatCamStickB(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) { fpsCamStick(g_origCamStickB, kCamStickB, rdram, ctx, runtime); }
+    void blackkatCamFollow(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (!fpsWrapActive(ctx, kCamFollow))
+        {
+            g_origCamFollow(rdram, ctx, runtime);
+            return;
+        }
+        const uint32_t rateAddr = getRegU32(ctx, 4) + 0x124u;
+        const float rate = tmRead<float>(rdram, rateAddr);
+        const float scaled = rate * g_fpsBlanks;
+        tmWrite<float>(rdram, rateAddr, scaled);
+        {
+            FpsBlankGuard guard(rdram, 1, 60);
+            g_origCamFollow(rdram, ctx, runtime);
+        }
+        if (tmRead<float>(rdram, rateAddr) == scaled)
+            tmWrite<float>(rdram, rateAddr, rate);
+    }
+    static void fpsCamMove(PS2Runtime::RecompiledFunction orig, uint32_t entry, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (!fpsWrapActive(ctx, entry))
+        {
+            orig(rdram, ctx, runtime);
+            return;
+        }
+        // blanks per second / blanks per frame = frames per second, as the function expects.
+        FpsBlankGuard guard(rdram, 1, std::max(1, static_cast<int32_t>(60.0f / g_fpsBlanks + 0.5f)));
+        orig(rdram, ctx, runtime);
+    }
+    void blackkatCamMoveA(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) { fpsCamMove(g_origCamMoveA, kCamMoveA, rdram, ctx, runtime); }
+    void blackkatCamMoveB(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) { fpsCamMove(g_origCamMoveB, kCamMoveB, rdram, ctx, runtime); }
+
+    // Game clock. FUN_00188EF0 (once per game frame) adds (int)(0x330D88 * 100 * time scale) to 0x330D60,
+    // hundredths of a vertical blank. With the integer count the clock only moves on some frames above 60
+    // (0, 1, 0, 1 at 120), and 500 functions read it. The clock can hold hundredths, so add the frame's real
+    // length, keeping the part of a hundredth that is left for the next frame.
+    constexpr uint32_t kGameClockAdd = 0x00188EF0u;
+    constexpr uint32_t kTmGameClock = 0x00330D60u; // s64 the game's clock, hundredths of a vertical blank
+    PS2Runtime::RecompiledFunction g_origGameClockAdd = nullptr;
+    void blackkatGameClockAdd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const float scale = tmRead<float>(rdram, kTmScale);
+        if (!fpsWrapActive(ctx, kGameClockAdd) || !(scale > 0.0f))
+        {
+            g_origGameClockAdd(rdram, ctx, runtime);
+            return;
+        }
+        g_fpsClockCarry += static_cast<double>(g_fpsBlanks) * 100.0 * static_cast<double>(scale);
+        const int64_t add = static_cast<int64_t>(std::floor(g_fpsClockCarry));
+        g_fpsClockCarry -= static_cast<double>(add);
+        tmWrite<int64_t>(rdram, kTmGameClock, tmRead<int64_t>(rdram, kTmGameClock) + add);
+        SET_GPR_S64(ctx, 2, add);
+        ctx->pc = getRegU32(ctx, 31);
+    }
+
+    // FUN_0022A540: a screen particle effect (50 particles of 0x20 bytes from obj+8: +0 in use, +0x10/+0x14
+    // position, +0x18/+0x1C velocity per blank). It moves them by velocity * (float)0x330D88, so above 60
+    // they stand still on the frames where the integer is 0. Run it with 1 blank and each live particle's
+    // velocity scaled by the frame's real length; afterwards put back the velocities the function left alone
+    // (a particle it started this frame keeps its own).
+    constexpr uint32_t kScreenFx = 0x0022A540u;
+    PS2Runtime::RecompiledFunction g_origScreenFx = nullptr;
+    void blackkatScreenFx(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t obj = getRegU32(ctx, 4);
+        if (!fpsWrapActive(ctx, kScreenFx) || obj == 0u)
+        {
+            g_origScreenFx(rdram, ctx, runtime);
+            return;
+        }
+        constexpr int kN = 50;
+        float vx[kN], vy[kN], sx[kN], sy[kN];
+        bool live[kN];
+        for (int i = 0; i < kN; ++i)
+        {
+            const uint32_t p = obj + 8u + static_cast<uint32_t>(i) * 0x20u;
+            live[i] = tmRead<int32_t>(rdram, p) == 1;
+            if (!live[i])
+                continue;
+            vx[i] = tmRead<float>(rdram, p + 0x18u);
+            vy[i] = tmRead<float>(rdram, p + 0x1Cu);
+            sx[i] = vx[i] * g_fpsBlanks;
+            sy[i] = vy[i] * g_fpsBlanks;
+            tmWrite<float>(rdram, p + 0x18u, sx[i]);
+            tmWrite<float>(rdram, p + 0x1Cu, sy[i]);
+        }
+        {
+            FpsBlankGuard guard(rdram, 1, 60);
+            g_origScreenFx(rdram, ctx, runtime);
+        }
+        for (int i = 0; i < kN; ++i)
+        {
+            if (!live[i])
+                continue;
+            const uint32_t p = obj + 8u + static_cast<uint32_t>(i) * 0x20u;
+            if (tmRead<float>(rdram, p + 0x18u) == sx[i])
+                tmWrite<float>(rdram, p + 0x18u, vx[i]);
+            if (tmRead<float>(rdram, p + 0x1Cu) == sy[i])
+                tmWrite<float>(rdram, p + 0x1Cu, vy[i]);
+        }
+    }
+
+    // FUN_00210288: a menu slider moved with the D-pad, 1/30 per frame into obj+0x1CC (obj = $a2), between 0
+    // and 1. Scale this frame's change to the frame's real length (the game's own 1/30 is right at 30).
+    constexpr uint32_t kMenuSlider = 0x00210288u;
+    PS2Runtime::RecompiledFunction g_origMenuSlider = nullptr;
+    void blackkatMenuSlider(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t obj = getRegU32(ctx, 6);
+        if (!fpsWrapActive(ctx, kMenuSlider) || obj == 0u)
+        {
+            g_origMenuSlider(rdram, ctx, runtime);
+            return;
+        }
+        const uint32_t addr = obj + 0x1CCu;
+        const float before = tmRead<float>(rdram, addr);
+        g_origMenuSlider(rdram, ctx, runtime);
+        const float after = tmRead<float>(rdram, addr);
+        const float delta = after - before;
+        if (delta != 0.0f && std::fabs(delta) <= 1.0f / 30.0f + 1e-5f && after > 0.0f && after < 1.0f)
+            tmWrite<float>(rdram, addr, std::min(1.0f, std::max(0.0f, before + delta * (g_fpsBlanks / 2.0f))));
     }
 
 
@@ -1929,6 +2366,118 @@ namespace
             ctx->pc = getRegU32(ctx, 31);
     }
 
+    // ---- Gameplay > "Ain't No Mountain High Enough" (debug menu) ----------------------------
+    // On foot, the ground contact pass FUN_0011fe08(mover) compares the terrain normal under the
+    // character with a per-island, per-ground-material slope limit:
+    //   limit = cos(record[0xE8 + 4 * material] degrees), record = FUN_00241d30(0x44D948, island)
+    //         = 0x44D948 + 0x218 + island * 0x144
+    //   if (mover+0x218 && normal_up < limit)  mover+0x210 = 1..4 (slide direction), +0x1D0 = 0.05
+    // The player's state update (FUN_001b0908 at 0x1B0C68) turns mover+0x210 = 1..4 into state 0x29,
+    // the slide back down the hill ("Slide timer expired" ends it after 30 ticks).
+    // With the switch on, the player's call (the one from FUN_001adba8, returning to 0x1AE2AC) sees
+    // a slope limit of 180 degrees for every material of the island, so no ground is ever too steep;
+    // the table is put back as soon as the call returns. Enemies and other characters are untouched.
+    constexpr uint32_t kGroundContact = 0x0011FE08u;
+    constexpr uint32_t kGroundContactPlayerRet = 0x001AE2ACu;
+    constexpr uint32_t kMapDb = 0x0044D948u;
+    constexpr uint32_t kMapRecord = 0x218u, kMapRecordSize = 0x144u, kMapSlopeLimit = 0xE8u;
+    constexpr uint32_t kPlayerIsland = 0x00411CF4u; // player status + 0x14
+    PS2Runtime::RecompiledFunction g_origGroundContact = nullptr;
+
+    void blackkatGroundContact(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        uint8_t *limits = nullptr;
+        if (getRegU32(ctx, 31) == kGroundContactPlayerRet && bkdebug::gameplay().noHillSlide)
+        {
+            int32_t island = -1;
+            if (const uint8_t *p = getMemPtr(rdram, kPlayerIsland))
+                std::memcpy(&island, p, 4);
+            if (island >= 0 && island < 90)
+                limits = getMemPtr(rdram, kMapDb + kMapRecord + static_cast<uint32_t>(island) * kMapRecordSize + kMapSlopeLimit);
+        }
+        if (!limits)
+        {
+            g_origGroundContact(rdram, ctx, runtime);
+            return;
+        }
+        float saved[8];
+        std::memcpy(saved, limits, sizeof(saved));
+        static int32_t s_loggedIsland = -1; // one line per island, to check the table in a log
+        if (int32_t island = 0; std::memcpy(&island, getMemPtr(rdram, kPlayerIsland), 4), island != s_loggedIsland)
+        {
+            s_loggedIsland = island;
+            std::fprintf(stderr, "[hillslide] on: island %d slope limits %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f degrees -> 180\n",
+                         island, saved[0], saved[1], saved[2], saved[3], saved[4], saved[5], saved[6], saved[7]);
+        }
+        const float flat[8] = {180.0f, 180.0f, 180.0f, 180.0f, 180.0f, 180.0f, 180.0f, 180.0f};
+        std::memcpy(limits, flat, sizeof(flat));
+        g_origGroundContact(rdram, ctx, runtime);
+        std::memcpy(limits, saved, sizeof(saved));
+    }
+
+    // ---- Cheats > "Buried chest reveal distance" (debug menu) -------------------------------
+    // FUN_0023cff8(chests = 0x43AF38, island, &dist) returns the nearest chest of the island that
+    // is active (+0x34) and still buried (+0x38), and stores its distance from the given point in
+    // *dist (world units, the game's fast estimate max(|dx|,|dz|) + 0.25 * min(|dx|,|dz|); -1 when
+    // there is none). Its callers compare that distance with constants compiled into the code:
+    //   0x22B1E0 (FUN_0022ac18, special action detector)  dist <= 2.0  -> action 2, the dig orb
+    //   0x21B664 (FUN_0021b5e8, the dig itself)          dist >  5.0  -> no dig (FUN_0020d5d8 instead)
+    //   0x23C100 (FUN_0023bfa0, per-frame chest pass)     dist <= 12.0 -> "treasure nearby" cue
+    // The literals cannot be patched, so the wrapper rescales the distance it hands back instead:
+    // real * 2.0 / reveal, for the orb check (so the game's "<= 2.0" means "<= reveal") and, when
+    // the reveal distance is above 2.0, also for the dig (whose "<= 5.0" then means "<= 2.5 *
+    // reveal", the same margin over the orb as in the game). Below 2.0 the dig is left alone. The
+    // cue and every other caller see the real distance. Called from 0x22B1D8 (also reached through
+    // entry_0022b1cc), 0x21B65C and 0x23C0F8 only; the return address tells them apart.
+    constexpr uint32_t kNearestBuriedChest = 0x0023CFF8u;
+    constexpr uint32_t kBuriedOrbRet = 0x0022B1E0u, kBuriedDigRet = 0x0021B664u;
+    constexpr float kBuriedOrbLimit = 2.0f; // the dig's own limit is 5.0 (FUN_0021b5e8)
+    PS2Runtime::RecompiledFunction g_origNearestBuriedChest = nullptr;
+
+    void blackkatNearestBuriedChest(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ra = getRegU32(ctx, 31), distAddr = getRegU32(ctx, 6);
+        g_origNearestBuriedChest(rdram, ctx, runtime);
+        // An EE checkpoint can stop the original part way (pc inside it); the rest then runs later
+        // through the unwrapped entry_0023d078, so there is nothing finished to adjust here.
+        if (ctx->pc != ra)
+            return;
+        const float reveal = bkdebug::gameplay().buriedChestRevealDist;
+        if (reveal == bkdebug::kBuriedChestRevealVanilla || reveal <= 0.0f || getRegU32(ctx, 2) == 0)
+            return;
+        if (ra != kBuriedOrbRet && !(ra == kBuriedDigRet && reveal > kBuriedOrbLimit))
+            return;
+        uint8_t *p = getMemPtr(rdram, distAddr);
+        if (!p)
+            return;
+        float dist = 0.0f;
+        std::memcpy(&dist, p, 4);
+        if (dist < 0.0f)
+            return;
+        const float seen = dist * kBuriedOrbLimit / reveal;
+        std::memcpy(p, &seen, 4);
+        // One line each time the orb check changes its answer for a chest, to check it in a log.
+        if (ra == kBuriedOrbRet)
+        {
+            static uint32_t s_chest = 0;
+            static int s_inRange = -1;
+            const int inRange = dist <= reveal ? 1 : 0;
+            const uint32_t chest = getRegU32(ctx, 2);
+            if (chest != s_chest || inRange != s_inRange)
+            {
+                s_chest = chest;
+                s_inRange = inRange;
+                std::fprintf(stderr, "[buriedchest] chest@%08x distance %.2f, reveal %.1f -> game sees %.2f (orb %s)\n",
+                             chest, dist, reveal, seen, inRange ? "shows" : "hidden");
+            }
+        }
+        else
+        {
+            std::fprintf(stderr, "[buriedchest] dig: chest@%08x distance %.2f, reveal %.1f -> game sees %.2f\n",
+                         getRegU32(ctx, 2), dist, reveal, seen);
+        }
+    }
+
     void applyBlackKatNtscU(PS2Runtime &runtime)
     {
         const bool padOk = runtime.replaceFunction(kScePadPortOpen, &blackkatScePadPortOpen);
@@ -2089,15 +2638,45 @@ namespace
             std::cerr << "[framelog] render@0x15C040 " << (r ? "bound" : "FAILED") << ", flip@0x15B3E8 " << (f ? "bound" : "FAILED")
                       << ", vu1wait@0x114528 " << (w ? "bound" : "FAILED") << ", vsyncpoll@0x188F60 " << (v ? "bound" : "FAILED") << std::endl;
         }
-        if (const char *f60 = std::getenv("BLACKKAT_60FPS"); f60 && (f60[0] == '1' || f60[0] == 'c'))
         {
-            g_fpsCountOnly = (f60[0] == 'c');
-            if (const char *v = std::getenv("BLACKKAT_60FPS_VSYNCS"); v && v[0]) g_fpsVsyncs = static_cast<uint32_t>(std::atoi(v));
-            if (const char *ft = std::getenv("BLACKKAT_60FPS_DT"); ft && ft[0]) g_fpsFrameTime = std::strtof(ft, nullptr);
+            const char *f60 = std::getenv("BLACKKAT_60FPS");
+            g_fpsEnvSet = f60 && f60[0];
+            g_fpsCountOnly = f60 && f60[0] == 'c';
+            if (f60 && f60[0] == '1')
+                g_fpsEnvRate = 60;
+            // BLACKKAT_FPS=<frames per second> or "unlimited" (the F1 menu's "Frame rate" for one run).
+            if (const char *fe = std::getenv("BLACKKAT_FPS"); fe && fe[0])
+            {
+                g_fpsEnvSet = true;
+                g_fpsEnvRate = (fe[0] == 'u' || fe[0] == 'U' || fe[0] == 'm' || fe[0] == 'M') ? 0 : std::atoi(fe);
+                if (g_fpsEnvRate != 0 && (g_fpsEnvRate < 30 || g_fpsEnvRate > 500))
+                    g_fpsEnvRate = 30;
+            }
+            if (const char *co = std::getenv("BLACKKAT_FPS_COARSE"); co && co[0] == '1')
+                g_fpsCoarse = true;
+            int wrapped = 0;
+            auto wrap = [&](uint32_t addr, PS2Runtime::RecompiledFunction &orig, PS2Runtime::RecompiledFunction fn) {
+                orig = runtime.lookupFunction(addr);
+                if (orig && runtime.replaceFunction(addr, fn))
+                    ++wrapped;
+                else
+                    std::cerr << "[blackkat] frame rate: wrapper for 0x" << std::hex << addr << std::dec << " FAILED" << std::endl;
+            };
+            wrap(kTickTimer, g_origTickTimer, &blackkatTickTimer);
+            wrap(kCamStickA, g_origCamStickA, &blackkatCamStickA);
+            wrap(kCamStickB, g_origCamStickB, &blackkatCamStickB);
+            wrap(kCamFollow, g_origCamFollow, &blackkatCamFollow);
+            wrap(kCamMoveA, g_origCamMoveA, &blackkatCamMoveA);
+            wrap(kCamMoveB, g_origCamMoveB, &blackkatCamMoveB);
+            wrap(kGameClockAdd, g_origGameClockAdd, &blackkatGameClockAdd);
+            wrap(kScreenFx, g_origScreenFx, &blackkatScreenFx);
+            wrap(kMenuSlider, g_origMenuSlider, &blackkatMenuSlider);
+            (void)wrapped;
             g_origPadRead60 = runtime.lookupFunction(kScePadRead);
             const bool ok = g_origPadRead60 && runtime.replaceFunction(kScePadRead, &blackkat60Fps);
-            std::cerr << "[blackkat] experimental 60 fps: vsyncs/frame=" << g_fpsVsyncs << " frame time=" << g_fpsFrameTime << " "
-                      << (ok ? "bound" : "FAILED") << std::endl;
+            if (g_fpsEnvSet || !ok)
+                std::cerr << "[blackkat] frame rate hook (scePadRead, " << wrapped << " of 9 timing wrappers) "
+                          << (ok ? "bound" : "FAILED") << std::endl;
         }
         if (const char *bl = std::getenv("BLACKKAT_BONELOG"); bl && std::atoi(bl) > 0)
         {
@@ -2204,6 +2783,17 @@ namespace
             std::cerr << "[smooth] camera interpolation on (look-at@0x152E60 " << (okL ? "bound" : "FAILED")
                       << ", camera@0x102B18 " << (okC ? "bound" : "FAILED")
                       << "); present warp in the host; set BLACKKAT_120FPS=1 for 120 Hz presents" << std::endl;
+        }
+
+        if (bkdebug::enabled())
+        {   // Gameplay > "Ain't No Mountain High Enough": does nothing until the switch is on
+            g_origGroundContact = runtime.lookupFunction(kGroundContact);
+            const bool ok = g_origGroundContact && runtime.replaceFunction(kGroundContact, &blackkatGroundContact);
+            std::cerr << "[blackkat] hill slide switch: ground contact@0x11FE08 " << (ok ? "bound" : "FAILED") << std::endl;
+            // Cheats > "Buried chest reveal distance": does nothing while the slider is at 2.0
+            g_origNearestBuriedChest = runtime.lookupFunction(kNearestBuriedChest);
+            const bool okB = g_origNearestBuriedChest && runtime.replaceFunction(kNearestBuriedChest, &blackkatNearestBuriedChest);
+            std::cerr << "[blackkat] buried chest reveal distance: nearest buried chest@0x23CFF8 " << (okB ? "bound" : "FAILED") << std::endl;
         }
 
         if (const char *il = std::getenv("BLACKKAT_ITEMLOG"); il && il[0] == '1')

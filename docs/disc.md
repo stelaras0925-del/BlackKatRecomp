@@ -62,3 +62,14 @@ Archives, not extracted by default:
 | `VID3.VIV` | Video archive. |
 
 Those files are large. Pull a single one later with `7z` if a milestone needs it, for example `7z x -o/tmp/viv your.iso NTSCVID.VIV`. Do not commit the result.
+
+## Disc image in memory
+
+When `blackkat` runs from a disc image (`--iso`, `BLACKKAT_ISO`), it maps the whole image read-only at start and a background thread reads it in once. Disc reads are then memory copies: the EE-side sector reads (`readHostRange` in `Kernel/Stubs/Helpers/Support.h`, which otherwise opens, seeks and closes the file for every read) and the IOP-side stream (`PS2IopHostAdapter::openHostFile`, opened with `fmemopen`). The code is `ps2x_host::discImageLoad` in `ps2_host_platform.h`.
+
+- The pages stay backed by the file. They show up as cached file data, not as memory the program owns, and the OS may drop them under memory pressure and read them again on demand. Nothing is pinned.
+- The NTSC-U image is about 2.4 GB.
+- `PS2X_CD_IMAGE_IN_RAM=0` turns it off (reads go to the file as before).
+- It does not apply when the game runs from extracted files instead of an image.
+- A scripted run from the main menu into the first sailing mission ends in the same state with it on and off (health, island, 257 chests, identical item table). No change in loading time was measured; with the image already in the OS file cache there is little to gain, the difference is on a cold start or a slow drive.
+

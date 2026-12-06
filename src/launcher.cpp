@@ -3,6 +3,7 @@
 // Built-in launcher (see launcher.h). Shown by `blackkat` with no arguments or with --launcher.
 
 #include "launcher.h"
+#include "host_platform.h" // executable path (Linux /proc, macOS dyld)
 
 #include "raylib.h"
 #include "rlgl.h"
@@ -10,6 +11,7 @@
 #include "rlImGui.h"
 #include "imgui_impl_raylib.h"
 #include "imgui_internal.h" // input queue (mouse position rescale)
+#include "ps2_ui.h"         // ps2xRuntime: the interface through OpenGL, or Metal on Apple Silicon
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -35,6 +37,9 @@
 #include <cerrno>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <crt_externs.h> // _NSGetArgv: the launcher child re-executes the binary
+#endif
 #include <thread>
 #include <vector>
 
@@ -44,6 +49,7 @@ namespace fs = std::filesystem;
 int ps2xMonitorResolve(const char *spec, const char *tag);
 void ps2xMonitorPlace(int mon, bool fullscreen, bool testHidden, bool allowResize, const char *tag);
 std::string ps2xMonitorListText();
+void *ps2xGlfwWindow(); // the GLFWwindow* (raylib's GetWindowHandle() is the NSWindow on macOS)
 
 struct GLFWwindow;
 extern "C" void glfwGetFramebufferSize(GLFWwindow *window, int *width, int *height);
@@ -189,13 +195,37 @@ std::string shellQuote(const std::string &s)
     return r + "'";
 }
 
-// Native file dialog through kdialog (KDE) or zenity; empty string when cancelled/unavailable.
+#if defined(__APPLE__)
+// AppleScript string literal (double-quoted, with \ and " escaped).
+std::string appleScriptQuote(const std::string &s)
+{
+    std::string r = "\"";
+    for (char c : s) { if (c == '\\' || c == '"') r += '\\'; r += c; }
+    return r + "\"";
+}
+#endif
+
+// Native file dialog through kdialog (KDE) or zenity, or the standard macOS open panel through
+// osascript; empty string when cancelled/unavailable.
 std::string fileDialog(const std::string &start, bool isoFilter, const std::string &title)
 {
     const char *desk = std::getenv("XDG_CURRENT_DESKTOP");
     const bool kde = desk && std::strstr(desk, "KDE");
     std::string cmd;
     const std::string dir = start.empty() ? std::string(std::getenv("HOME") ? std::getenv("HOME") : ".") : start;
+#if defined(__APPLE__)
+    // "choose file" runs in the osascript process, so no automation permission is needed. The
+    // ELF has no usable extension (SLUS_203.65), so only the disc image dialog filters by type.
+    (void)kde;
+    std::error_code dec;
+    std::string script = "POSIX path of (choose file with prompt " + appleScriptQuote(title);
+    if (isoFilter)
+        script += " of type {\"iso\", \"bin\", \"public.iso-image\", \"public.disk-image\"}";
+    if (fs::is_directory(dir, dec))
+        script += " default location (POSIX file " + appleScriptQuote(dir) + ")";
+    script += ")";
+    cmd = "/usr/bin/osascript -e 'activate' -e " + shellQuote(script);
+#else
     if ((kde || !onPath("zenity")) && onPath("kdialog"))
         cmd = "kdialog --title " + shellQuote(title) + " --getopenfilename " + shellQuote(dir) + " " +
               shellQuote(isoFilter ? "*.iso *.ISO *.bin *.BIN|Disc images" : "SLUS_203.65|Game ELF");
@@ -204,6 +234,7 @@ std::string fileDialog(const std::string &start, bool isoFilter, const std::stri
               (isoFilter ? " --file-filter='Disc images | *.iso *.ISO *.bin *.BIN' --file-filter='All files | *'" : "");
     else
         return {};
+#endif
     cmd += " 2>/dev/null";
     std::string out;
     if (FILE *p = ::popen(cmd.c_str(), "r"))
@@ -218,14 +249,14 @@ std::string fileDialog(const std::string &start, bool isoFilter, const std::stri
 fs::path exeDir(const char *argv0)
 {
     std::error_code ec;
-    fs::path p = fs::read_symlink("/proc/self/exe", ec);
-    if (ec && argv0) p = fs::absolute(argv0, ec);
+    fs::path p = bkhost::executablePath();
+    if (p.empty() && argv0) p = fs::absolute(argv0, ec);
     return p.parent_path();
 }
 
 fs::path repoRootGuess(const char *argv0)
 {
-    // build/linux-release/bin/blackkat -> repository root
+    // build/<preset>/bin/blackkat (linux-release, macos-release, ...) -> repository root
     fs::path d = exeDir(argv0);
     for (int i = 0; i < 4 && !d.empty(); ++i, d = d.parent_path())
         if (fs::exists(d / "tools" / "extract_iso.sh"))
@@ -245,7 +276,11 @@ std::string configPath()
     if (const char *x = std::getenv("XDG_CONFIG_HOME"); x && x[0] == '/')
         base = x;
     else if (const char *h = std::getenv("HOME"); h && h[0])
+#if defined(__APPLE__)
+        base = fs::path(h) / "Library" / "Application Support"; // ~/Library/Application Support/blackkat/config.ini
+#else
         base = fs::path(h) / ".config";
+#endif
     else
         base = ".";
     return (base / "blackkat" / "config.ini").string();
@@ -281,7 +316,7 @@ static void parseSettings(std::istream &f, Settings &s)
         auto b = [&]() { return v == "1" || v == "true" || v == "yes" || v == "on"; };
         if (k == "iso") s.iso = v;
         else if (k == "elf") s.elf = v;
-        else if (k == "renderer") { s.gpu = (v != "cpu"); s.vulkan = (v == "vulkan"); }
+        else if (k == "renderer") { s.gpu = (v != "cpu"); s.vulkan = (v == "vulkan"); s.metal = (v == "metal"); }
         else if (k == "scale") s.scale = std::clamp(std::atoi(v.c_str()), 1, 4);
         else if (k == "antialiasing") s.aa = (v == "fxaa");
         else if (k == "text_filter") g_textFilter = (v == "off") ? 0 : (v == "smooth") ? 1 : 2;
@@ -289,6 +324,7 @@ static void parseSettings(std::istream &f, Settings &s)
         else if (k == "menu_font") g_menuFont = (v == "original") ? 0 : 1;   // imfell (also old original_hd / vector)
         else if (k == "audio") s.audio = b();
         else if (k == "movies") s.movies = b();
+        else if (k == "vu1_native") s.vu1Native = b();
         else if (k == "fullscreen") s.fullscreen = b();
         else if (k == "monitor") s.monitor = v;
         else if (k == "aspect") s.widescreen = (v == "16:9");
@@ -306,7 +342,7 @@ static std::string serializeSettings(const Settings &s)
     std::ostringstream f;
     f << "iso=" << s.iso << "\n"
       << "elf=" << s.elf << "\n"
-      << "renderer=" << (!s.gpu ? "cpu" : s.vulkan ? "vulkan" : "gpu") << "\n"
+      << "renderer=" << (!s.gpu ? "cpu" : s.metal ? "metal" : s.vulkan ? "vulkan" : "gpu") << "\n"
       << "scale=" << s.scale << "\n"
       << "antialiasing=" << (s.aa ? "fxaa" : "off") << "\n"
       << "text_filter=" << (g_textFilter == 0 ? "off" : g_textFilter == 1 ? "smooth" : "sharp") << "\n"
@@ -314,6 +350,7 @@ static std::string serializeSettings(const Settings &s)
       << "menu_font=" << (g_menuFont ? "imfell" : "original") << "\n"
       << "audio=" << (s.audio ? 1 : 0) << "\n"
       << "movies=" << (s.movies ? 1 : 0) << "\n"
+      << "vu1_native=" << (s.vu1Native ? 1 : 0) << "\n"
       << "fullscreen=" << (s.fullscreen ? 1 : 0) << "\n"
       << "window=" << s.winW << "x" << s.winH << "\n"
       << "monitor=" << s.monitor << "\n"
@@ -402,16 +439,20 @@ void applyToEnv(const Settings &s)
     auto set = [](const char *k, const std::string &v) { ::setenv(k, v.c_str(), 0); };
     if (!s.iso.empty()) set("BLACKKAT_ISO", s.iso);
     set("PS2X_GS_GPU", s.gpu ? "1" : "0");
-    set("PS2X_GS_BACKEND", !s.gpu ? "cpu" : s.vulkan ? "vulkan" : "gl");
-    set("PS2X_GS_SCALE", std::to_string(s.gpu && !s.vulkan ? std::clamp(s.scale, 1, 4) : 1));
+    const bool vulkan = s.vulkan && !s.metal;
+    set("PS2X_GS_BACKEND", !s.gpu ? "cpu" : s.metal ? "metal" : vulkan ? "vulkan" : "gl");
+    // OpenGL and Metal share one renderer and its internal resolution setting.
+    set("PS2X_GS_SCALE", std::to_string(s.gpu && !vulkan ? std::clamp(s.scale, 1, 4) : 1));
     // Vulkan renders at its own scale (PS2X_VK_SCALE); its OpenGL reference stays at 1x
-    set("PS2X_VK_SCALE", std::to_string(s.gpu && s.vulkan ? std::clamp(s.scale, 1, 4) : 1));
-    set("PS2X_VK_AA", s.gpu && s.vulkan && s.aa ? "fxaa" : "off");
+    set("PS2X_VK_SCALE", std::to_string(s.gpu && vulkan ? std::clamp(s.scale, 1, 4) : 1));
+    set("PS2X_VK_AA", s.gpu && vulkan && s.aa ? "fxaa" : "off");
     set("PS2X_VK_TEXT_FILTER", g_textFilter == 0 ? "off" : g_textFilter == 1 ? "smooth" : "sharp");
     set("PS2X_VK_RIPPLE", g_ripple == 2 ? "0" : g_ripple == 1 ? "0.4" : "1");
     set("PS2X_VK_FONT", g_menuFont ? "imfell" : "off");
     if (!s.audio) set("PS2X_HOST_AUDIO", "0");
     set("BLACKKAT_PLAY_FMV", s.movies ? "1" : "0");
+    // Read once when VU1 first runs, after this: a launch-time setting. An explicit PS2X_VU1_PROGS wins.
+    set("PS2X_VU1_PROGS", s.vu1Native ? "1" : "0");
     set("PS2X_FULLSCREEN", s.fullscreen ? "1" : "0");
     // 16:9: the picture is presented at 16:9, so the window gets a 16:9 width for the chosen height.
     const int winW = s.widescreen ? ((s.winH * 16 / 9) + 1) / 2 * 2 : s.winW;
@@ -432,13 +473,47 @@ static bool runLauncherUi(Settings &s, const char *argv0);
 // global state across CloseWindow(); with the launcher in-process the game window inherited
 // HIGHDPI and was offset/cropped at 125% scaling. The child sends the chosen settings back
 // through a pipe. BLACKKAT_LAUNCHER_INPROC=1 restores the in-process launcher.
+//
+// macOS: AppKit must not be used in a forked child that has not exec'ed, so there the child
+// re-executes this binary with the same arguments and BLACKKAT_LAUNCHER_CHILD_FD=<write end>.
+// The new process parses the command line as usual, reaches runLauncher() again, shows the UI
+// and writes the settings to that descriptor.
+static void launcherChildFinish(Settings &s, const char *argv0, int fd)
+{
+    const bool go = runLauncherUi(s, argv0);
+    if (go)
+    {
+        const std::string out = serializeSettings(s);
+        size_t off = 0;
+        while (off < out.size())
+        {
+            const ssize_t n = write(fd, out.data() + off, out.size() - off);
+            if (n <= 0)
+                break;
+            off += static_cast<size_t>(n);
+        }
+    }
+    close(fd);
+    std::fflush(nullptr);
+    _exit(go ? 0 : 1);
+}
+
 bool runLauncher(Settings &s, const char *argv0)
 {
+    if (const char *childFd = std::getenv("BLACKKAT_LAUNCHER_CHILD_FD"); childFd && childFd[0])
+    {
+        const int fd = std::atoi(childFd);
+        unsetenv("BLACKKAT_LAUNCHER_CHILD_FD");
+        launcherChildFinish(s, argv0, fd); // does not return
+    }
     const char *inproc = std::getenv("BLACKKAT_LAUNCHER_INPROC");
     int fds[2];
     if ((inproc && inproc[0] == '1') || pipe(fds) != 0)
         return runLauncherUi(s, argv0);
     std::fflush(nullptr);
+#if defined(__APPLE__)
+    const std::string selfExe = bkhost::executablePath().string();
+#endif
     const pid_t pid = fork();
     if (pid < 0)
     {
@@ -449,22 +524,15 @@ bool runLauncher(Settings &s, const char *argv0)
     if (pid == 0)
     {
         close(fds[0]);
-        const bool go = runLauncherUi(s, argv0);
-        if (go)
+#if defined(__APPLE__)
+        if (!selfExe.empty())
         {
-            const std::string out = serializeSettings(s);
-            size_t off = 0;
-            while (off < out.size())
-            {
-                const ssize_t n = write(fds[1], out.data() + off, out.size() - off);
-                if (n <= 0)
-                    break;
-                off += static_cast<size_t>(n);
-            }
+            setenv("BLACKKAT_LAUNCHER_CHILD_FD", std::to_string(fds[1]).c_str(), 1);
+            execv(selfExe.c_str(), *_NSGetArgv());
+            unsetenv("BLACKKAT_LAUNCHER_CHILD_FD"); // exec failed: run the UI here as a last resort
         }
-        close(fds[1]);
-        std::fflush(nullptr);
-        _exit(go ? 0 : 1);
+#endif
+        launcherChildFinish(s, argv0, fds[1]); // does not return
     }
     close(fds[1]);
     std::string in;
@@ -512,6 +580,34 @@ std::string fcMatch(const char *pattern)
     std::string ext = fs::path(out).extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return (ext == ".ttf" || ext == ".otf") ? out : std::string();
+}
+
+// UI fonts. Linux: whatever fontconfig picks. macOS: the first of a few fonts every install has
+// (fontconfig is rarely present there and, when it is, returns arbitrary user-installed fonts
+// whose line height can overflow the fixed panel); fontconfig is the fallback. Nothing is bundled.
+std::string systemFont(bool serifBold)
+{
+#if defined(__APPLE__)
+    static const char *const kSans[] = {"/System/Library/Fonts/Supplemental/Arial.ttf",
+                                        "/System/Library/Fonts/Supplemental/Verdana.ttf",
+                                        "/System/Library/Fonts/Supplemental/Tahoma.ttf",
+                                        "/Library/Fonts/Arial.ttf"};
+    static const char *const kSerifBold[] = {"/System/Library/Fonts/Supplemental/Georgia Bold.ttf",
+                                             "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf",
+                                             "/Library/Fonts/Georgia Bold.ttf"};
+    std::error_code ec;
+    if (serifBold)
+    {
+        for (const char *p : kSerifBold)
+            if (fs::is_regular_file(p, ec)) return p;
+    }
+    else
+    {
+        for (const char *p : kSans)
+            if (fs::is_regular_file(p, ec)) return p;
+    }
+#endif
+    return fcMatch(serifBold ? "serif:style=Bold" : "sans-serif:style=Regular");
 }
 
 struct UiFonts
@@ -617,6 +713,74 @@ void drawSea(float t, int w, int h)
     }
 }
 
+// The same night sea as drawSea(), as Dear ImGui draw commands (the launcher drawn by Metal: nothing goes
+// through raylib's OpenGL drawing). Coordinates in the units of the ImGui frame.
+void drawSeaIm(ImDrawList *dl, float t, float w, float h)
+{
+    const auto col = [](int r, int g, int b, int a) { return IM_COL32(r, g, b, a); };
+    dl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(w, h), col(6, 14, 36, 255), col(6, 14, 36, 255), col(8, 72, 92, 255), col(8, 72, 92, 255));
+    const float mx = w * 0.86f, my = h * 0.075f;
+    {
+        // moon glow: a fan from the opaque centre colour to a transparent rim
+        const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
+        const ImU32 inner = col(255, 236, 190, 46), outer = col(255, 236, 190, 0);
+        const float r = h * 0.22f;
+        constexpr int kSeg = 48;
+        dl->PrimReserve(kSeg * 3, kSeg + 1);
+        const ImDrawIdx base = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
+        dl->PrimWriteVtx(ImVec2(mx, my), uv, inner);
+        for (int i = 0; i < kSeg; ++i)
+        {
+            const float a = static_cast<float>(i) * (2.0f * 3.14159265f / kSeg);
+            dl->PrimWriteVtx(ImVec2(mx + r * std::cos(a), my + r * std::sin(a)), uv, outer);
+        }
+        for (int i = 0; i < kSeg; ++i)
+        {
+            dl->PrimWriteIdx(base);
+            dl->PrimWriteIdx(static_cast<ImDrawIdx>(base + 1 + i));
+            dl->PrimWriteIdx(static_cast<ImDrawIdx>(base + 1 + (i + 1) % kSeg));
+        }
+    }
+    dl->AddCircleFilled(ImVec2(mx, my), h * 0.035f, col(255, 246, 222, 235), 40);
+    for (int i = 0; i < 70; ++i)
+    {
+        const uint32_t r = 2654435761u * static_cast<uint32_t>(i + 1);
+        const float sx = static_cast<float>(r % 997u) / 997.0f * w;
+        const float sy = static_cast<float>((r >> 10) % 991u) / 991.0f * h * 0.5f;
+        const float tw = 0.55f + 0.45f * std::sin(t * (0.8f + (i % 7) * 0.3f) + i);
+        dl->AddCircleFilled(ImVec2(sx, sy), (i % 9 == 0) ? 1.6f : 1.0f, col(230, 240, 255, static_cast<int>(120 * tw)), 8);
+    }
+    for (int i = 0; i < 26; ++i) // moon path on the water
+    {
+        const float y = h * 0.60f + i * (h * 0.40f / 26.0f);
+        const float half = 6.0f + i * 3.2f;
+        const float off = std::sin(t * 1.7f + i * 0.9f) * (4.0f + i * 0.6f);
+        const int a = static_cast<int>(std::max(0.0f, 70.0f - i * 2.2f) * (0.6f + 0.4f * std::sin(t * 3.1f + i * 1.3f)));
+        dl->AddRectFilled(ImVec2(mx - half + off, y), ImVec2(mx + half + off, y + 2.0f), col(255, 236, 190, a));
+    }
+    struct Layer { float y, amp, k, speed; ImU32 body, crest; };
+    const Layer layers[] = {
+        {0.60f, 7.0f, 0.020f, 0.55f, col(10, 52, 78, 120), col(120, 190, 210, 70)},
+        {0.70f, 9.0f, 0.016f, -0.75f, col(8, 44, 68, 150), col(110, 180, 200, 70)},
+        {0.81f, 11.0f, 0.013f, 0.95f, col(6, 36, 58, 185), col(100, 170, 190, 75)},
+        {0.92f, 13.0f, 0.011f, -1.15f, col(4, 28, 46, 215), col(90, 160, 180, 80)},
+    };
+    const float step = 6.0f;
+    for (const Layer &L : layers)
+    {
+        ImVec2 prev{};
+        for (float fx = 0.0f; fx <= w + step; fx += step)
+        {
+            const float y = h * L.y + L.amp * std::sin(fx * L.k + t * L.speed) + L.amp * 0.4f * std::sin(fx * L.k * 2.3f - t * L.speed * 1.6f);
+            dl->AddRectFilled(ImVec2(fx, y), ImVec2(fx + step, h), L.body);
+            const ImVec2 cur{fx, y};
+            if (fx > 0.0f)
+                dl->AddLine(prev, cur, L.crest, 1.5f);
+            prev = cur;
+        }
+    }
+}
+
 // Dark wood panel with a gold double trim and corner studs (behind the ImGui window contents).
 void drawPanel(ImDrawList *dl, ImVec2 a, ImVec2 b)
 {
@@ -667,8 +831,25 @@ void rowLabel(const char *text, float col)
 // desktop DPI even without FLAG_WINDOW_HIGHDPI (reads past the framebuffer at 125%).
 Image screenshotImage()
 {
+    if (ps2xUiOnMetal())
+    {
+        // Drawn by Metal: the frame that ps2x_metal_ui_capture_next() asked for.
+        Image img = {};
+        const unsigned char *px = nullptr;
+        int cw = 0, ch = 0;
+        if (ps2x_metal_ui_captured(&px, &cw, &ch) && cw > 0 && ch > 0)
+        {
+            img.data = RL_MALLOC(static_cast<size_t>(cw) * ch * 4u);
+            std::memcpy(img.data, px, static_cast<size_t>(cw) * ch * 4u);
+            img.width = cw;
+            img.height = ch;
+            img.mipmaps = 1;
+            img.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+        }
+        return img;
+    }
     int w = 0, h = 0;
-    glfwGetFramebufferSize(static_cast<GLFWwindow *>(GetWindowHandle()), &w, &h);
+    glfwGetFramebufferSize(static_cast<GLFWwindow *>(ps2xGlfwWindow()), &w, &h);
     Image img = {};
     img.data = rlReadScreenPixels(w, h);
     img.width = w;
@@ -684,7 +865,7 @@ Vector2 GetMouseScaleForLog()
     // GetMousePosition() = cursor * scale; probe with a known cursor is not possible without moving
     // the real cursor, so report the ratio of screen size to framebuffer size (raylib's HIGHDPI scale).
     int fbw = 0, fbh = 0;
-    glfwGetFramebufferSize(static_cast<GLFWwindow *>(GetWindowHandle()), &fbw, &fbh);
+    glfwGetFramebufferSize(static_cast<GLFWwindow *>(ps2xGlfwWindow()), &fbw, &fbh);
     return Vector2{fbw ? static_cast<float>(GetScreenWidth()) / fbw : 1.0f, fbh ? static_cast<float>(GetScreenHeight()) / fbh : 1.0f};
 }
 
@@ -755,15 +936,22 @@ static bool runLauncherUi(Settings &s, const char *argv0)
     const bool legacyHidpi = std::getenv("BLACKKAT_LAUNCHER_RAYLIB_HIDPI") && std::getenv("BLACKKAT_LAUNCHER_RAYLIB_HIDPI")[0] == '1';
     unsigned flags = FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT | (legacyHidpi ? FLAG_WINDOW_HIGHDPI : 0u);
     const bool testHidden = tw && (tw[0] == 'h' || tw[0] == 'H');
-    const bool testUnfocused = tw && (tw[0] == 'u' || tw[0] == 'U');
+    // background (as for the game window): shown without focus, on top so that it is not covered.
+    const bool testBackground = tw && (tw[0] == 'b' || tw[0] == 'B');
+    const bool testUnfocused = (tw && (tw[0] == 'u' || tw[0] == 'U')) || testBackground;
     if (testHidden) flags |= FLAG_WINDOW_HIDDEN | FLAG_WINDOW_UNFOCUSED;
-    else if (testUnfocused) flags |= FLAG_WINDOW_UNFOCUSED;
+    else if (testUnfocused) flags |= FLAG_WINDOW_UNFOCUSED | (testBackground ? FLAG_WINDOW_TOPMOST : 0u);
     else flags |= FLAG_WINDOW_HIDDEN; // shown after it is placed on the chosen monitor
     SetConfigFlags(flags);
     SetTraceLogLevel(LOG_WARNING);
     constexpr float kDesignW = 920.0f, kDesignH = 802.0f, kMinUi = 0.75f, kMaxUi = 3.0f;
     InitWindow(static_cast<int>(kDesignW), static_cast<int>(kDesignH), "Black Kat - BlackKatRecomp launcher");
+#if defined(__APPLE__)
+    // macOS window sizes are in points, which the system already scales on Retina displays.
+    const float dpi = 1.0f;
+#else
     const float dpi = std::clamp(GetWindowScaleDPI().y, 1.0f, 4.0f); // desktop scale (X11: Xft.dpi/96)
+#endif
     if (!legacyHidpi)
     {
         SetWindowSize(static_cast<int>(std::lround(kDesignW * dpi)), static_cast<int>(std::lround(kDesignH * dpi)));
@@ -860,6 +1048,16 @@ static bool runLauncherUi(Settings &s, const char *argv0)
     SetTraceLogLevel(LOG_INFO);
     SetTargetFPS(60);
     SetExitKey(KEY_NULL); // Esc / B cancel inside the UI; close with the window button or Quit
+#if defined(__APPLE__) && defined(__aarch64__)
+    {
+        // Apple Silicon: the launcher is drawn by Metal, in a layer over raylib's view (raylib keeps the window and
+        // the input). PS2X_METAL_UI=0 or PS2X_METAL_WINDOW=0 keeps the OpenGL drawing.
+        const char *mu = std::getenv("PS2X_METAL_UI"), *mw = std::getenv("PS2X_METAL_WINDOW");
+        if (!(mu && mu[0] == '0') && !(mw && mw[0] == '0'))
+            std::fprintf(stderr, "[launcher] drawn by Metal: %s\n", ps2x_metal_ui_attach(GetWindowHandle(), 1) ? "yes" : "no (attach failed), OpenGL");
+    }
+#endif
+    const bool metalUi = ps2xUiOnMetal();
     rlImGuiSetup(true);
     ImGuiIO &io = ImGui::GetIO();
     io.IniFilename = nullptr;
@@ -870,8 +1068,8 @@ static bool runLauncherUi(Settings &s, const char *argv0)
     // raylib/ImGui's built-in font if fontconfig finds nothing. Nothing is bundled.
     UiFonts fonts;
     {
-        const std::string sans = fcMatch("sans-serif:style=Regular");
-        const std::string serif = fcMatch("serif:style=Bold");
+        const std::string sans = systemFont(false);
+        const std::string serif = systemFont(true);
         if (!sans.empty())
             fonts.ui = io.Fonts->AddFontFromFileTTF(sans.c_str(), 17.0f);
         if (!serif.empty())
@@ -903,7 +1101,14 @@ static bool runLauncherUi(Settings &s, const char *argv0)
     const int winSizes[][2] = {{640, 448}, {960, 672}, {1280, 896}, {1600, 1120}, {1920, 1344}};
     const char *winNames[] = {"640 x 448", "960 x 672", "1280 x 896", "1600 x 1120", "1920 x 1344", "Custom"};
     const char *scaleLabels[] = {"1x", "2x", "3x", "4x"};
+#if defined(__APPLE__)
+    // Metal is offered on macOS only (the renderer needs an Apple Silicon GPU).
+    const char *rendererLabels[] = {"OpenGL", "Metal", "Vulkan", "CPU"};
+    const int rendererCount = 4, rendererMetal = 1, rendererVulkan = 2, rendererCpu = 3;
+#else
     const char *rendererLabels[] = {"OpenGL", "Vulkan", "CPU (software)"};
+    const int rendererCount = 3, rendererMetal = -1, rendererVulkan = 1, rendererCpu = 2;
+#endif
     const char *modeLabels[] = {"Windowed", "Fullscreen"};
     const char *promptLabels[] = {"PS2  (original)", "Xbox  (A B X Y)", "Auto"};
     bool gpB = false;
@@ -949,6 +1154,18 @@ static bool runLauncherUi(Settings &s, const char *argv0)
         const int PW = GetScreenWidth(), PH = GetScreenHeight();
         const float ui = legacyHidpi ? 1.0f : std::clamp(std::min(PW / kDesignW, PH / kDesignH), kMinUi, kMaxUi);
         const float W = PW / ui, H = PH / ui; // window size in UI units (>= 920x760 in one axis)
+        // macOS: the window size is in points and a Retina framebuffer has more pixels than that
+        // (raylib scales its own drawing). Fonts are rasterised for the real pixel density and
+        // the backend's scissor needs the points -> pixels factor. 1 everywhere else.
+        float backing = 1.0f;
+#if defined(__APPLE__)
+        {
+            int fbw = 0, fbh = 0;
+            glfwGetFramebufferSize(static_cast<GLFWwindow *>(ps2xGlfwWindow()), &fbw, &fbh);
+            if (!legacyHidpi && PW > 0 && fbw > 0)
+                backing = static_cast<float>(fbw) / static_cast<float>(PW);
+        }
+#endif
         const float t = static_cast<float>(GetTime());
         if (IsKeyPressed(KEY_F11) || (IsKeyPressed(KEY_ENTER) && (IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT))))
             ToggleBorderlessWindowed();
@@ -987,7 +1204,11 @@ static bool runLauncherUi(Settings &s, const char *argv0)
 
         BeginDrawing();
         ClearBackground(Color{6, 14, 36, 255});
-        drawSea(t, PW, PH); // background in window pixels, full size every frame
+        if (!metalUi)
+            drawSea(t, PW, PH); // background in window pixels, full size every frame
+        else if ((!shotPath.empty() && frame == 60) ||
+                 (!resizePrefix.empty() && frame >= 20 && (frame - 20) % kStep == 30))
+            ps2x_metal_ui_capture_next(); // this frame is saved as a screenshot below
         g_hoverName.clear();
         if (legacyHidpi)
             rlImGuiBegin();
@@ -998,7 +1219,7 @@ static bool runLauncherUi(Settings &s, const char *argv0)
             ImGui_ImplRaylib_NewFrame();
             ImGui_ImplRaylib_ProcessEvents();
             io.DisplaySize = ImVec2(W, H);
-            io.DisplayFramebufferScale = ImVec2(ui, ui);
+            io.DisplayFramebufferScale = ImVec2(ui * backing, ui * backing);
             const float tiny = std::numeric_limits<float>::min(); // rlImGui's "no mouse" position
             for (ImGuiInputEvent &e : ImGui::GetCurrentContext()->InputEventsQueue)
                 if (e.Type == ImGuiInputEventType_MousePos && e.MousePos.PosX != tiny && e.MousePos.PosX != -FLT_MAX)
@@ -1010,6 +1231,8 @@ static bool runLauncherUi(Settings &s, const char *argv0)
                 io.AddMousePosEvent(probeX / ui, probeY / ui);
             ImGui::NewFrame();
         }
+        if (metalUi)
+            drawSeaIm(ImGui::GetBackgroundDrawList(), t, io.DisplaySize.x, io.DisplaySize.y); // the background, in the frame's units
         if (navShow && frame > 2) ImGui::SetNavCursorVisible(true);
         // Layout in UI units: a 920x760 block (title + panel) centred in the window; the panel grows
         // sideways up to 1040 wide on wide windows and keeps its design height on tall ones.
@@ -1098,10 +1321,19 @@ static bool runLauncherUi(Settings &s, const char *argv0)
         sectionHeader(fonts, "Display");
         const float segW = std::min(420.0f, innerW - col);
         rowLabel("Renderer", col);
-        int r = !s.gpu ? 2 : s.vulkan ? 1 : 0;
-        if (segmented("renderer", rendererLabels, 3, &r, segW)) { s.gpu = (r != 2); s.vulkan = (r == 1); }
+        if (rendererMetal < 0)
+            s.metal = false;
+        int r = !s.gpu ? rendererCpu : s.metal ? rendererMetal : s.vulkan ? rendererVulkan : 0;
+        if (segmented("renderer", rendererLabels, rendererCount, &r, segW))
+        {
+            s.gpu = (r != rendererCpu);
+            s.vulkan = (r == rendererVulkan);
+            s.metal = (r == rendererMetal);
+        }
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("OpenGL is the default. Vulkan is experimental and falls back to OpenGL if it fails.");
+            ImGui::SetTooltip(rendererMetal >= 0
+                                  ? "OpenGL is the default. Metal is the same renderer on Apple's graphics API.\nVulkan is experimental. Metal and Vulkan fall back to OpenGL if they fail."
+                                  : "OpenGL is the default. Vulkan is experimental and falls back to OpenGL if it fails.");
         rowLabel("Resolution", col);
         ImGui::BeginDisabled(!s.gpu);
         int si = std::clamp(s.scale, 1, 4) - 1;
@@ -1134,18 +1366,25 @@ static bool runLauncherUi(Settings &s, const char *argv0)
             const char *txL[] = {"Pixel text", "Smooth", "Sharp"};
             const char *rpL[] = {"Ripple", "Soft", "Calm"};
             const float hw = (segW - 14.0f) * 0.5f;
-            ImGui::BeginDisabled(!(s.gpu && s.vulkan));
+            // Text upscale and menu font are drawn by the Vulkan renderer only; the water ripple setting
+            // works with every GPU renderer (OpenGL, Metal, Vulkan).
+            const bool vkOnly = s.gpu && s.vulkan && !s.metal;
+            ImGui::BeginDisabled(!vkOnly);
             ImGui::BeginGroup();
             segmented("textf", txL, 3, &g_textFilter, hw);
             ImGui::EndGroup();
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                 ImGui::SetTooltip("Upscales menu / HUD text and 2D art at 2x-4x resolution.\nSharp: smooth crisp letter outlines. Smooth: soft filtering. Pixel text: original look. Vulkan only.");
+            ImGui::EndDisabled();
             ImGui::SameLine(0, 14);
+            ImGui::BeginDisabled(!s.gpu);
             ImGui::BeginGroup();
             segmented("ripple", rpL, 3, &g_ripple, hw);
             ImGui::EndGroup();
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                ImGui::SetTooltip("Water reflections: Ripple is the original effect (breaks the reflection into small squares),\nSoft reduces the ripple, Calm gives a clean mirror. Vulkan only.");
+                ImGui::SetTooltip("Water reflections: Ripple is the original effect (breaks the reflection into small squares),\nSoft reduces the ripple, Calm gives a clean mirror. OpenGL, Metal and Vulkan.");
+            ImGui::EndDisabled();
+            ImGui::BeginDisabled(!vkOnly);
             // vk21: front-end menu font: the original bitmap font or IM FELL English Italic (SIL OFL)
             const char *mfL[] = {"Original font", "IM FELL"};
             ImGui::SetCursorPosX(col);
@@ -1206,6 +1445,10 @@ static bool runLauncherUi(Settings &s, const char *argv0)
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Screen for the game window (windowed: centred, fullscreen: borderless on that screen).\nThe launcher opens there next time.");
         }
+        rowLabel("Performance", col);
+        ImGui::Checkbox("Native C++ VU1 programs##vu1native", &s.vu1Native);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Hand-written C++ versions of the two busiest VU1 microprograms: the same results, about 5 times faster\n(about 90 instead of 70 frames per second at Unlimited). Off runs every microprogram as on the PS2.\nTakes effect at launch. PS2X_VU1_PROGS in the environment wins over this.");
 
         sectionHeader(fonts, "Controls");
         rowLabel("Button prompts", col);
@@ -1274,7 +1517,13 @@ static bool runLauncherUi(Settings &s, const char *argv0)
         }
         ImGui::End();
         if (legacyHidpi)
-            rlImGuiEnd();
+            ps2xUiEnd();
+        else if (metalUi)
+        {
+            // Metal maps the frame's rectangle (UI units) onto the window itself: nothing to rescale.
+            ImGui::Render();
+            ps2xUiDrawMetal(ImGui::GetDrawData());
+        }
         else
         {
             // Render the UI-unit draw data scaled to window pixels (vertices and clip rects); the
@@ -1289,6 +1538,10 @@ static bool runLauncherUi(Settings &s, const char *argv0)
                 }
             dd->ScaleClipRects(ImVec2(ui, ui));
             io.DisplaySize = ImVec2(static_cast<float>(PW), static_cast<float>(PH));
+#if defined(__APPLE__)
+            // rlImGui multiplies its scissor rectangles by this on macOS (window points -> pixels).
+            io.DisplayFramebufferScale = ImVec2(backing, backing);
+#endif
             ImGui_ImplRaylib_RenderDrawData(dd);
         }
         EndDrawing();
@@ -1301,7 +1554,7 @@ static bool runLauncherUi(Settings &s, const char *argv0)
                 if (ph == 30)
                 {
                     int fbw = 0, fbh = 0;
-                    glfwGetFramebufferSize(static_cast<GLFWwindow *>(GetWindowHandle()), &fbw, &fbh);
+                    glfwGetFramebufferSize(static_cast<GLFWwindow *>(ps2xGlfwWindow()), &fbw, &fbh);
                     const Vector2 ms = GetMouseScaleForLog();
                     std::fprintf(stderr, "[launcher:resize] %-9s requested=%dx%d screen=%dx%d render=%dx%d framebuffer=%dx%d ui=%.3f ui_units=%.0fx%.0f screen_per_fb=%.3f\n",
                                  testSizes[idx].name, testSizes[idx].w, testSizes[idx].h, GetScreenWidth(), GetScreenHeight(), GetRenderWidth(), GetRenderHeight(),

@@ -13,6 +13,7 @@
 #
 # Exit codes: 0 everything applied (or applied now); 1 conflict / error; 2 --check found pending patches.
 # Runs under bash, so calling it from fish or zsh is fine: ./tools/apply_patches.sh
+# Sticks to bash 3.2 features so the /bin/bash that ships with macOS can run it.
 set -euo pipefail
 
 mode=apply; yes=0; quiet=0
@@ -46,7 +47,12 @@ if [ ! -e "$sub/.git" ]; then
 fi
 head="$(git -C "$sub" rev-parse HEAD)"
 
-mapfile -t patches < <(grep -v '^[[:space:]]*\(#\|$\)' "$series")
+patches=()
+while IFS= read -r line || [ -n "$line" ]; do
+    trimmed="${line#"${line%%[![:space:]]*}"}" # leading whitespace removed
+    case "$trimmed" in '' | '#'*) continue ;; esac
+    patches+=("$trimmed")
+done < "$series"
 
 if [ "$mode" = reset ]; then
     say "This restores third_party/PS2Recomp to $pin:"

@@ -1,5 +1,5 @@
 diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
-index 589d76850a7e3c9b99eea17d66ba0a8cad7d3f24..52366a678c788357ca8b9fad751d9beb3cb1bb3f 100644
+index 589d76850a7e3c9b99eea17d66ba0a8cad7d3f24..66aeda04604cd41fb7a601ff95040c8108ace43f 100644
 --- a/ps2xRuntime/CMakeLists.txt
 +++ b/ps2xRuntime/CMakeLists.txt
 @@ -383,12 +383,14 @@ add_library(ps2_runtime STATIC
@@ -17,10 +17,39 @@ index 589d76850a7e3c9b99eea17d66ba0a8cad7d3f24..52366a678c788357ca8b9fad751d9beb
      src/lib/ps2_vif1_interpreter.cpp
      src/lib/vu/ps2_vu1_core.cpp
      src/lib/vu/ps2_vu1_upper.cpp
-@@ -507,6 +509,42 @@ target_include_directories(ps2_runtime PUBLIC
+@@ -507,6 +509,72 @@ target_include_directories(ps2_runtime PUBLIC
  )
  
  target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
++
++if(APPLE)
++    # The OpenGL GS backend (gs_gpu_backend.inl) creates an offscreen CGL context and takes its
++    # GL entry points from OpenGL.framework.
++    find_library(PS2X_OPENGL_FRAMEWORK OpenGL REQUIRED)
++    target_link_libraries(ps2_runtime PUBLIC "${PS2X_OPENGL_FRAMEWORK}")
++
++    # Metal GS renderer (PS2X_GS_BACKEND=metal): the GPU renderer's logic stays in gs_gpu_backend.inl,
++    # gs_metal_device.mm is the Objective-C++ device layer under it.
++    option(PS2X_METAL "Build the Metal GS renderer (macOS)" ON)
++    if(PS2X_METAL)
++        # Built by the C++ compiler in Objective-C++ mode, so the project does not have to enable
++        # the OBJCXX language (which would change how dependencies build their own .m files).
++        target_sources(ps2_runtime PRIVATE src/lib/gs/gs_metal_device.mm)
++        set_source_files_properties(src/lib/gs/gs_metal_device.mm PROPERTIES
++            LANGUAGE CXX
++            COMPILE_OPTIONS "-x;objective-c++;-fobjc-arc"
++            SKIP_UNITY_BUILD_INCLUSION TRUE
++            SKIP_PRECOMPILE_HEADERS TRUE)
++        target_compile_definitions(ps2_runtime PRIVATE PS2X_GS_METAL=1)
++        find_library(PS2X_METAL_FRAMEWORK Metal REQUIRED)
++        find_library(PS2X_FOUNDATION_FRAMEWORK Foundation REQUIRED)
++        find_library(PS2X_COREGRAPHICS_FRAMEWORK CoreGraphics REQUIRED)
++        find_library(PS2X_QUARTZCORE_FRAMEWORK QuartzCore REQUIRED)
++        find_library(PS2X_APPKIT_FRAMEWORK AppKit REQUIRED)
++        target_link_libraries(ps2_runtime PUBLIC "${PS2X_METAL_FRAMEWORK}" "${PS2X_FOUNDATION_FRAMEWORK}"
++            "${PS2X_COREGRAPHICS_FRAMEWORK}" "${PS2X_QUARTZCORE_FRAMEWORK}" "${PS2X_APPKIT_FRAMEWORK}")
++    endif()
++endif()
 +
 +# Optional Vulkan GS backend (PS2X_GS_BACKEND=vulkan at run time). Builds without Vulkan: the factory is a stub.
 +find_package(Vulkan QUIET)
@@ -28,7 +57,8 @@ index 589d76850a7e3c9b99eea17d66ba0a8cad7d3f24..52366a678c788357ca8b9fad751d9beb
 +if(PS2X_VULKAN AND Vulkan_FOUND)
 +    target_compile_definitions(ps2_runtime PRIVATE PS2X_HAVE_VULKAN=1)
 +    target_link_libraries(ps2_runtime PUBLIC Vulkan::Vulkan)
-+    find_program(PS2X_GLSLANG_VALIDATOR glslangValidator)
++    # Newer glslang packages (e.g. Homebrew on macOS) name the tool "glslang".
++    find_program(PS2X_GLSLANG_VALIDATOR NAMES glslangValidator glslang)
 +    if(PS2X_GLSLANG_VALIDATOR)
 +        set(_vk_spv_dir ${CMAKE_CURRENT_BINARY_DIR}/gs_vk_shaders)
 +        file(MAKE_DIRECTORY ${_vk_spv_dir})
@@ -416,10 +446,10 @@ index 0000000000000000000000000000000000000000..42fa046e8150a270837769e6eaa68566
 +}
 diff --git a/ps2xRuntime/src/lib/gs/gs_vk_backend.cpp b/ps2xRuntime/src/lib/gs/gs_vk_backend.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..75b79a8e4e5e9a2ff125d44b82000af195755cb5
+index 0000000000000000000000000000000000000000..48688187cfce97285099975ba2466c6011120312
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_vk_backend.cpp
-@@ -0,0 +1,675 @@
+@@ -0,0 +1,707 @@
 +// Vulkan GS backend, Phase 3 skeleton (PS2X_GS_BACKEND=vulkan; default renderer stays GL/CPU).
 +//
 +// Stage 0 (this file): instance (+ VK_LAYER_KHRONOS_validation and a debug messenger when PS2X_VK_VALIDATE=1),
@@ -446,6 +476,7 @@ index 0000000000000000000000000000000000000000..75b79a8e4e5e9a2ff125d44b82000af1
 +#include <cmath>
 +#include <unordered_map>
 +#include <filesystem> // vk21: menu font asset lookup (gs_vk_font.inl)
++#include "ps2_host_platform.h" // executable path for the font lookup (Linux, macOS)
 +#include <fstream>
 +
 +// PS2X_RD=1 (opt-in): camera-only re-render of in-between frames (gs_vk_render.inl). The renderer publishes
@@ -540,6 +571,21 @@ index 0000000000000000000000000000000000000000..75b79a8e4e5e9a2ff125d44b82000af1
 +            }
 +            VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
 +            ici.pApplicationInfo = &app;
++            // Layered (non-conformant) drivers such as MoltenVK on macOS are only listed when the
++            // instance opts in to portability enumeration.
++            {
++                uint32_t ne = 0;
++                vkEnumerateInstanceExtensionProperties(nullptr, &ne, nullptr);
++                std::vector<VkExtensionProperties> ep(ne);
++                vkEnumerateInstanceExtensionProperties(nullptr, &ne, ep.data());
++                for (uint32_t i = 0; i < ne; ++i)
++                    if (std::strcmp(ep[i].extensionName, "VK_KHR_portability_enumeration") == 0)
++                    {
++                        exts.push_back("VK_KHR_portability_enumeration");
++                        ici.flags |= 0x00000001; // VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
++                        break;
++                    }
++            }
 +            ici.enabledLayerCount = static_cast<uint32_t>(layers.size());
 +            ici.ppEnabledLayerNames = layers.data();
 +            ici.enabledExtensionCount = static_cast<uint32_t>(exts.size());
@@ -614,11 +660,27 @@ index 0000000000000000000000000000000000000000..75b79a8e4e5e9a2ff125d44b82000af1
 +                vkGetPhysicalDeviceProperties(m_phys, &props);
 +                limits = props.limits;
 +            }
++            // A device that exposes VK_KHR_portability_subset (MoltenVK) requires it to be enabled.
++            std::vector<const char *> devExts;
++            {
++                uint32_t ne = 0;
++                vkEnumerateDeviceExtensionProperties(m_phys, nullptr, &ne, nullptr);
++                std::vector<VkExtensionProperties> ep(ne);
++                vkEnumerateDeviceExtensionProperties(m_phys, nullptr, &ne, ep.data());
++                for (uint32_t i = 0; i < ne; ++i)
++                    if (std::strcmp(ep[i].extensionName, "VK_KHR_portability_subset") == 0)
++                    {
++                        devExts.push_back("VK_KHR_portability_subset");
++                        break;
++                    }
++            }
 +            VkDeviceCreateInfo dvci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
 +            dvci.pNext = &f13;
 +            dvci.queueCreateInfoCount = 1;
 +            dvci.pQueueCreateInfos = &qci;
 +            dvci.pEnabledFeatures = &feat;
++            dvci.enabledExtensionCount = static_cast<uint32_t>(devExts.size());
++            dvci.ppEnabledExtensionNames = devExts.data();
 +            if (VkResult r = vkCreateDevice(m_phys, &dvci, nullptr, &m_dev); r != VK_SUCCESS)
 +                return fail("vkCreateDevice", r);
 +            // stash line-width cap for 1 GS-pixel lines at scale N (see gs_vk_render.inl)
@@ -1097,7 +1159,7 @@ index 0000000000000000000000000000000000000000..75b79a8e4e5e9a2ff125d44b82000af1
 +#endif
 diff --git a/ps2xRuntime/src/lib/gs/gs_vk_font.inl b/ps2xRuntime/src/lib/gs/gs_vk_font.inl
 new file mode 100644
-index 0000000000000000000000000000000000000000..4f0f41808c086852a54442839fe68f93919beb7c
+index 0000000000000000000000000000000000000000..1933324d48d5c768c356fd519777a416d4edc49f
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_vk_font.inl
 @@ -0,0 +1,316 @@
@@ -1145,8 +1207,8 @@ index 0000000000000000000000000000000000000000..4f0f41808c086852a54442839fe68f93
 +        std::error_code ec;
 +        std::vector<fs::path> dirs;
 +        if (const char *d = std::getenv("PS2X_VK_FONT_DIR")) dirs.emplace_back(d);
-+        fs::path exe = fs::read_symlink("/proc/self/exe", ec);
-+        if (!ec)
++        const fs::path exe = ps2x_host::executablePath();
++        if (!exe.empty())
 +            for (fs::path d = exe.parent_path(); !d.empty() && dirs.size() < 8; d = d.parent_path())
 +            {
 +                dirs.push_back(d / "assets" / "fonts");

@@ -18,7 +18,8 @@ SYSTEM.CNF, that ELF, and every .IRX / .IMG into ${DEST}/, keeping paths
 relative to the disc root. .VIV archives (FILES.VIV, NTSCVID.VIV, VID2.VIV,
 VID3.VIV, and any other .VIV) are not extracted.
 
-Requires 7z (p7zip or 7-zip) or, if 7z is not installed, xorriso.
+Requires 7z (p7zip or 7-zip) or, if 7z is not installed, xorriso or bsdtar.
+macOS needs nothing extra: its /usr/bin/tar is bsdtar, which reads ISO 9660.
 EOF
 }
 
@@ -37,7 +38,8 @@ fi
 
 ISO="$1"
 [[ -f "$ISO" ]] || die "not a file: $ISO"
-ISO="$(realpath "$ISO")"
+# realpath(1) is missing on macOS before 13; cd + pwd works everywhere.
+ISO="$(cd "$(dirname "$ISO")" && pwd -P)/$(basename "$ISO")"
 
 if command -v 7z >/dev/null 2>&1; then
     TOOL="7z"
@@ -45,8 +47,14 @@ elif command -v 7zz >/dev/null 2>&1; then
     TOOL="7zz"
 elif command -v xorriso >/dev/null 2>&1; then
     TOOL="xorriso"
+elif command -v bsdtar >/dev/null 2>&1; then
+    TOOL="bsdtar"
+    BSDTAR="bsdtar"
+elif tar --version 2>/dev/null | grep -qi 'bsdtar'; then
+    TOOL="bsdtar" # macOS: /usr/bin/tar is bsdtar (libarchive)
+    BSDTAR="tar"
 else
-    die "need 7z (p7zip / 7-zip) or xorriso"
+    die "need 7z (p7zip / 7-zip), xorriso, or bsdtar"
 fi
 
 WORKDIR="$(mktemp -d)"
@@ -59,6 +67,12 @@ if [[ "$TOOL" == "xorriso" ]]; then
     xorriso -indev "$ISO" -find / -type f 2>/dev/null \
         | sed -e "s/^'//" -e "s/'$//" -e 's#^/##' \
         >"$LIST"
+elif [[ "$TOOL" == "bsdtar" ]]; then
+    # Directories end in "/"; "." is the image root.
+    "$BSDTAR" -tf "$ISO" 2>/dev/null \
+        | sed -e 's#^\./##' \
+        | grep -v -e '/$' -e '^\.$' \
+        >"$LIST" || true
 else
     # 7z l -slt prints the archive itself first (no Folder field), then each
     # member. Keep files only (Folder = -).
@@ -89,7 +103,8 @@ keep_file() {
     local base
     base="$(basename "$1")"
     base="${base%;1}"
-    local lower="${base,,}"
+    local lower
+    lower="$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')" # no ${var,,} in bash 3.2 (macOS)
     case "$lower" in
         *.viv) return 1 ;;
         system.cnf | slus_203.65) return 0 ;;
@@ -121,6 +136,15 @@ extract_one() {
     mkdir -p "$(dirname "$out")"
     if [[ "$TOOL" == "xorriso" ]]; then
         xorriso -osirrox on -indev "$ISO" -extract "/${raw#/}" "$out" >/dev/null
+    elif [[ "$TOOL" == "bsdtar" ]]; then
+        local tmp
+        tmp="$(mktemp -d)"
+        if ! "$BSDTAR" -xf "$ISO" -C "$tmp" "$raw" 2>/dev/null || [[ ! -f "${tmp}/${raw}" ]]; then
+            rm -rf "$tmp"
+            die "bsdtar did not write ${raw}"
+        fi
+        mv "${tmp}/${raw}" "$out"
+        rm -rf "$tmp"
     else
         local tmp
         tmp="$(mktemp -d)"
@@ -146,7 +170,10 @@ while IFS=$'\t' read -r raw rel; do
     extract_one "$raw" "$rel"
 done <"${WORKDIR}/selected.txt"
 
-mapfile -t ELVES < <(find "$STAGE" -type f -iname 'SLUS_203.65' ! -iname '*.viv')
+ELVES=()
+while IFS= read -r elf_path; do
+    ELVES+=("$elf_path")
+done < <(find "$STAGE" -type f -iname 'SLUS_203.65' ! -iname '*.viv')
 [[ ${#ELVES[@]} -gt 0 ]] || die "SLUS_203.65 was selected but is not in the extract tree"
 if [[ ${#ELVES[@]} -ne 1 ]]; then
     printf 'extract_iso: more than one SLUS_203.65:\n' >&2
@@ -155,8 +182,12 @@ if [[ ${#ELVES[@]} -ne 1 ]]; then
 fi
 
 ELF="${ELVES[0]}"
-ACTUAL_SIZE="$(stat -c%s "$ELF")"
-ACTUAL_MD5="$(md5sum "$ELF" | awk '{print $1}')"
+ACTUAL_SIZE="$(wc -c <"$ELF" | tr -d '[:space:]')" # stat -c is GNU-only
+if command -v md5sum >/dev/null 2>&1; then
+    ACTUAL_MD5="$(md5sum "$ELF" | awk '{print $1}')"
+else
+    ACTUAL_MD5="$(md5 -q "$ELF")" # macOS
+fi
 if [[ "$ACTUAL_SIZE" != "$EXPECTED_SIZE" || "$ACTUAL_MD5" != "$EXPECTED_MD5" ]]; then
     die "SLUS_203.65 is not NTSC-U v1.00 (size ${ACTUAL_SIZE}, md5 ${ACTUAL_MD5}; expected size ${EXPECTED_SIZE}, md5 ${EXPECTED_MD5}). Nothing was written to ${DEST}."
 fi
